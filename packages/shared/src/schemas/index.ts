@@ -133,11 +133,69 @@ export const ProjectSchemas = {
   }),
 } as const;
 
+const emailAccountConnection = z.object({
+  host: z.string().min(1).max(255),
+  port: z.number().int().min(1).max(65535),
+  security: z.enum(['TLS', 'STARTTLS']),
+  username: z.string().min(1).max(255),
+  authMethod: z.literal('PASSWORD'),
+}).strict();
+const emailAccountImap = emailAccountConnection.extend({
+  folders: z.array(z.string().min(1).max(100)).min(1).max(10).default(['INBOX']),
+});
+const emailAccountPassword = z.string().min(1).max(4096);
+
+export const EmailAccountSchemas = {
+  create: z.object({
+    from: email.transform(value => value.trim().toLowerCase()),
+    fromName: z.string().max(100).optional(),
+    replyTo: email.optional(),
+    domainId: uuid,
+    userId: uuid,
+    dailyLimit: z.number().int().min(1).max(1000).optional(),
+    smtp: emailAccountConnection.optional(),
+    imap: emailAccountImap.optional(),
+    smtpPassword: emailAccountPassword.optional(),
+    imapPassword: emailAccountPassword.optional(),
+  }).strict(),
+  update: z.object({
+    fromName: z.string().max(100).nullable().optional(),
+    replyTo: email.nullable().optional(),
+    dailyLimit: z.number().int().min(1).max(1000).nullable().optional(),
+    status: z.enum(['ACTIVE', 'PAUSED', 'REQUIRES_SETUP']).optional(),
+    inboundEnabled: z.boolean().optional(),
+    smtp: emailAccountConnection.optional(),
+    imap: emailAccountImap.optional(),
+    smtpPassword: emailAccountPassword.nullable().optional(),
+    imapPassword: emailAccountPassword.nullable().optional(),
+  }).strict(),
+  probe: z.object({protocol: z.enum(['smtp', 'imap'])}).strict(),
+} as const;
+
+export const AgentSchemas = {
+  create: z.object({name: z.string().min(1).max(100), description: z.string().max(500).optional(), url: z.string().url(), headers: z.record(z.string()).optional(), timeoutSeconds: z.number().int().min(60).max(7200).default(1800)}).strict(),
+  update: z.object({name: z.string().min(1).max(100).optional(), description: z.string().max(500).optional(), url: z.string().url().optional(), headers: z.record(z.string()).optional(), timeoutSeconds: z.number().int().min(60).max(7200).optional()}).strict(),
+} as const;
+
+export const CallbackSchemas = {
+  agentReturn: z.object({
+    version: z.literal(1), success: z.boolean(), type: z.enum(['completed', 'failed', 'cancelled']),
+    eventId: z.string().min(8).max(200), idempotencyKey: z.string().min(8).max(200),
+    data: z.object({
+      subject: z.string().min(1).max(998).refine(value => !/[\u0000-\u001f\u007f]/.test(value), 'Subject must be a single line').optional(),
+      body: z.string().min(1).max(200000).optional(), metadata: z.record(z.unknown()).optional(),
+    }).optional(),
+    error: z.string().max(1000).nullable().optional(),
+  }).strict().refine(payload => payload.success === (payload.type === 'completed') &&
+    (!payload.success || (!!payload.data?.subject && !!payload.data?.body)), {message: 'Invalid callback outcome or missing content'}),
+} as const;
+
 export const ContactSchemas = {
   create: z.object({
     email,
     subscribed: z.boolean().default(true),
     data: jsonSchema.optional(),
+    user: email.optional(),
   }),
   bulkAction: z.discriminatedUnion('mode', [
     z.object({
@@ -336,6 +394,45 @@ export const WorkflowSchemas = {
   }),
 };
 
+const minuteOfDay = z.number().int().min(0).max(1439);
+
+export const ColdWorkflowSendSchema = z.object({
+  version: z.literal(1),
+  content: z.discriminatedUnion('mode', [
+    z.object({mode: z.literal('TEMPLATE'), templateId: uuid}).strict(),
+    z.object({mode: z.literal('AGENT'), agentId: uuid, fallback: z.discriminatedUnion('mode', [
+      z.object({mode: z.literal('FAIL')}).strict(),
+      z.object({mode: z.literal('TEMPLATE'), templateId: uuid}).strict(),
+    ]).default({mode: 'FAIL'})}).strict(),
+  ]),
+  sender: z.discriminatedUnion('mode', [
+    z.object({mode: z.literal('FIXED'), emailAccountId: uuid}).strict(),
+    z.object({mode: z.literal('ROTATE'), emailAccountIds: z.array(uuid).min(1).max(100).optional()}).strict(),
+  ]),
+  delivery: z.object({
+    mode: z.literal('COLD'),
+    // A direct key in contact.data; invalid/missing values use fallbackTimezone.
+    timezoneKey: z.string().min(1).max(100).optional(),
+    fallbackTimezone: z.string().min(1).max(100).refine(timezone => {
+      try {
+        new Intl.DateTimeFormat('en', {timeZone: timezone});
+        return !/^[+-]/.test(timezone);
+      } catch {
+        return false;
+      }
+    }, 'Expected an IANA timezone'),
+    // ISO weekdays: Monday = 1, Sunday = 7. No overnight windows in v1.
+    weekdays: z.array(z.number().int().min(1).max(7)).min(1).max(7),
+    startMinute: minuteOfDay,
+    endMinute: z.number().int().min(1).max(1440),
+    minimumGapMinutes: z.number().int().min(0).max(525600).default(0),
+    thread: z.literal('REPLY').default('REPLY'),
+    stopOnHumanReply: z.literal(true).default(true),
+  }).strict().refine(window => window.startMinute < window.endMinute, 'Expected a non-overnight send window'),
+}).strict();
+
+export type ColdWorkflowSend = z.infer<typeof ColdWorkflowSendSchema>;
+
 export const WorkflowStepConfigSchemas = {
   sendEmail: z.object({
     templateId: uuid,
@@ -468,6 +565,19 @@ export const DomainSchemas = {
     projectId: uuid,
   }),
 };
+
+export const CampaignAccountBroadcastSchema = z.object({
+  version: z.literal(1),
+  sender: z.discriminatedUnion('mode', [
+    z.object({mode: z.literal('FIXED'), emailAccountId: z.string().uuid()}).strict(),
+    z.object({mode: z.literal('ROTATE'), emailAccountIds: z.array(z.string().uuid()).min(2).max(50)}).strict(),
+  ]),
+  content: z.discriminatedUnion('mode', [
+    z.object({mode: z.literal('STATIC')}).strict(),
+    z.object({mode: z.literal('AGENT'), agentId: z.string().uuid(), fallback: z.enum(['PAUSE', 'STATIC'])}).strict(),
+  ]),
+}).strict().refine(config => config.sender.mode === 'FIXED' ||
+  new Set(config.sender.emailAccountIds).size === config.sender.emailAccountIds.length, 'Duplicate email accounts');
 
 export const CampaignSchemas = {
   create: z.object({

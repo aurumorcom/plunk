@@ -1,4 +1,4 @@
-import {CampaignStatus, EmailSourceType, EmailStatus, WorkflowExecutionStatus} from '@plunk/db';
+import {CampaignStatus, EmailSourceType, EmailStatus, Prisma, WorkflowExecutionStatus} from '@plunk/db';
 import {type Job, Queue} from 'bullmq';
 import type {RedisOptions} from 'ioredis';
 import signale from 'signale';
@@ -36,6 +36,20 @@ const redisConnection: RedisOptions = {
   enableReadyCheck: false,
   ...parseRedisUrl(REDIS_URL),
 };
+
+export type ImapReconcileJob =
+  | {kind: 'sweep'; after?: string}
+  | {kind: 'folder'; projectId: string; accountId: string; folder: string};
+
+export const imapReconcileQueue = new Queue<ImapReconcileJob>('imap-reconcile', {
+  connection: redisConnection,
+  defaultJobOptions: {attempts: 3, backoff: {type: 'exponential', delay: 5000}, removeOnComplete: true, removeOnFail: true},
+});
+
+export const inboundEmailQueue = new Queue<{receiptId: string}>('inbound-email', {
+  connection: redisConnection,
+  defaultJobOptions: {attempts: 4, backoff: {type: 'exponential', delay: 5000}, removeOnComplete: true, removeOnFail: true},
+});
 
 export const emailQueue = new Queue<SendEmailJobData>('email', {
   connection: redisConnection,
@@ -390,21 +404,32 @@ export class QueueService {
     }
   }
 
+  /** The database owns timing and idempotency; completed jobs must not block a later wake-up. */
+  public static async queueColdWorkflowEmail(emailId: string, at: Date): Promise<void> {
+    await emailQueue.add('send-email', {emailId}, {
+      jobId: `cold-email-${emailId}-${at.getTime()}`,
+      delay: Math.max(0, at.getTime() - Date.now()),
+      priority: emailPriorityFor(EmailSourceType.WORKFLOW),
+      removeOnComplete: true, removeOnFail: true,
+    });
+  }
+
   /** Re-queue a scheduled email whose time has passed but whose job was lost */
-  public static async requeueScheduledEmail(emailId: string): Promise<void> {
+  public static async requeueScheduledEmail(emailId: string, accountBroadcast = false): Promise<void> {
     await emailQueue.add(
       'send-email',
       {emailId},
       {
-        jobId: `email-sweep-${emailId}`,
-        priority: emailPriorityFor(EmailSourceType.TRANSACTIONAL),
+        jobId: accountBroadcast ? `account-broadcast-email-${emailId}` : `email-sweep-${emailId}`,
+        priority: emailPriorityFor(accountBroadcast ? EmailSourceType.CAMPAIGN : EmailSourceType.TRANSACTIONAL),
+        ...(accountBroadcast ? {removeOnComplete: true, removeOnFail: true} : {}),
       },
     );
   }
 
-  public static async queueCampaignBatch(data: CampaignBatchJobData): Promise<Job<CampaignBatchJobData>> {
+  public static async queueCampaignBatch(data: CampaignBatchJobData, jobId?: string): Promise<Job<CampaignBatchJobData>> {
     return campaignQueue.add('process-batch', data, {
-      jobId: `campaign-${data.campaignId}-batch-${data.batchNumber}`,
+      jobId: jobId ?? `campaign-${data.campaignId}-batch-${data.batchNumber}`,
     });
   }
 
@@ -412,13 +437,14 @@ export class QueueService {
     executionId: string,
     stepId: string,
     delay?: number,
+    jobId = `workflow-${executionId}-${stepId}`,
   ): Promise<Job<WorkflowStepJobData>> {
     return workflowQueue.add(
       'process-step',
       {executionId, stepId, type: 'process-step'},
       {
         delay,
-        jobId: `workflow-${executionId}-${stepId}`,
+        jobId,
       },
     );
   }
@@ -744,9 +770,10 @@ export class QueueService {
     signale.info(`[QUEUE] Cancelling all pending jobs for project ${projectId}`);
 
     // Cancel all scheduled campaigns for this project. A disable is final for what was planned:
-    // re-enabling the project must not send them, so the campaign itself is cancelled, not only its job
+    // re-enabling the project must not send legacy scheduled campaigns. Opt-in broadcasts
+    // instead retain their durable cursor and defer while the project is disabled.
     const scheduledCampaigns = await prisma.campaign.findMany({
-      where: {projectId, status: CampaignStatus.SCHEDULED},
+      where: {projectId, status: CampaignStatus.SCHEDULED, accountBroadcastConfig: {equals: Prisma.DbNull}},
       select: {id: true},
     });
 
@@ -766,7 +793,7 @@ export class QueueService {
     // Cancel scheduled transactional emails (`delivery.at`) for the same reason, and release
     // the throttle claims they held. Their queued jobs find them CANCELLED and do nothing.
     const scheduledEmails = await prisma.email.findMany({
-      where: {projectId, status: EmailStatus.SCHEDULED},
+      where: {projectId, status: EmailStatus.SCHEDULED, OR: [{campaignId: null}, {requiresAccountSmtp: false}]},
       select: {id: true},
     });
 
@@ -865,6 +892,17 @@ export class QueueService {
 
   public static async closeAll(): Promise<void> {
     await Promise.all([
+      imapReconcileQueue.close(),
+      inboundEmailQueue.close(),
+      idempotencyKeyCleanupQueue.close(),
+      emailBodyCleanupQueue.close(),
+      campaignCancelCleanupQueue.close(),
+      cardVerificationQueue.close(),
+      campaignStatsSweepQueue.close(),
+      cardVerificationSweepQueue.close(),
+      snoozeSweepQueue.close(),
+      scheduledEmailSweepQueue.close(),
+      contactFieldsQueue.close(),
       emailQueue.close(),
       campaignQueue.close(),
       workflowQueue.close(),

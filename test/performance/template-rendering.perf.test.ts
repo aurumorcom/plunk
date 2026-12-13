@@ -47,9 +47,11 @@ describe('Performance: Template Rendering at Scale', () => {
    * per-render compile costs far more than 6×.
    *
    * The margin is wide: a CI run that failed the unscaled floors still measured 41.7k
-   * and 4.2k renders/s, roughly 5× above the scaled ones.
+   * and 4.2k renders/s, roughly 5× above the scaled ones. The manual release benchmark
+   * opts out of scaling even though GitHub Actions sets CI=true.
    */
-  const CI_SLOWDOWN = process.env.CI ? 6 : 1;
+  const strictRelease = process.env.PLUNK_STRICT_TEMPLATE_BENCHMARK === '1';
+  const CI_SLOWDOWN = process.env.CI && !strictRelease ? 6 : 1;
 
   /**
    * heapUsed counts garbage the collector has not reached yet, and rendering produces
@@ -144,8 +146,7 @@ describe('Performance: Template Rendering at Scale', () => {
       const rendersPerSecond = (ITERATIONS / duration) * 1000;
       const floor = 50_000 / CI_SLOWDOWN;
       console.log(
-        `[PERF] minimal template, parse hoisted: ${Math.round(rendersPerSecond).toLocaleString()} renders/s ` +
-          `(floor ${Math.round(floor).toLocaleString()})`,
+        `[PERF] minimal template, parse hoisted: ${rendersPerSecond} renders/s (required >${floor})`,
       );
 
       expect(rendersPerSecond).toBeGreaterThan(floor);
@@ -166,9 +167,8 @@ describe('Performance: Template Rendering at Scale', () => {
       const rendersPerSecond = (ITERATIONS / duration) * 1000;
       const floor = 5_000 / CI_SLOWDOWN;
       console.log(
-        `[PERF] compiled render: ${Math.round(rendersPerSecond).toLocaleString()} renders/s ` +
-          `(${(duration / ITERATIONS).toFixed(4)} ms/render, ${characters.toLocaleString()} chars, ` +
-          `floor ${Math.round(floor).toLocaleString()})`,
+        `[PERF] compiled render: ${rendersPerSecond} renders/s ` +
+          `(${(duration / ITERATIONS).toFixed(4)} ms/render, ${characters.toLocaleString()} chars, required >${floor})`,
       );
 
       expect(characters).toBeGreaterThan(0);

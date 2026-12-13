@@ -11,6 +11,7 @@ import {requeueOverdueScheduledEmails} from '../../jobs/scheduled-email-sweep-pr
 import {BillingLimitService} from '../../services/BillingLimitService.js';
 import {EmailService} from '../../services/EmailService.js';
 import {QueueService, emailQueue} from '../../services/QueueService.js';
+import {sendRawEmail} from '../../services/SESService.js';
 import {SecurityService} from '../../services/SecurityService.js';
 
 vi.mock('../../services/SESService.js', () => ({
@@ -61,6 +62,22 @@ describe('Transactional delivery', () => {
 
     const template = await factories.createTemplate({projectId, from, type: TemplateType.TRANSACTIONAL});
     templateId = template.id;
+  });
+
+  it.each([EmailSourceType.WORKFLOW, EmailSourceType.CAMPAIGN])('keeps legacy %s on SES without falling back for invalid account intent', async sourceType => {
+    const contact = await factories.createContact({projectId, email: 'legacy@recipient.fixture.test', subscribed: true});
+    const campaign = sourceType === EmailSourceType.CAMPAIGN ? await prisma.campaign.create({data: {
+      projectId, name: 'Legacy fixture', from, subject: 'Legacy', body: '<p>Legacy</p>', status: 'SENDING', totalRecipients: 2,
+    }}) : null;
+    const data = {projectId, contactId: contact.id, from, subject: 'Legacy', body: '<p>Legacy</p>', sourceType, campaignId: campaign?.id};
+    const invalid = await prisma.email.create({data: {...data, requiresAccountSmtp: true}});
+    const legacy = await prisma.email.create({data});
+    await processEmailJob(invalid.id);
+    expect(sendRawEmail).not.toHaveBeenCalled();
+    expect(await prisma.email.findUniqueOrThrow({where: {id: invalid.id}})).toMatchObject({status: 'FAILED', smtpSubmissionStartedAt: null});
+    await processEmailJob(legacy.id);
+    expect(sendRawEmail).toHaveBeenCalledOnce();
+    expect(await prisma.email.findUniqueOrThrow({where: {id: legacy.id}})).toMatchObject({status: 'SENT', emailAccountId: null});
   });
 
   describe('throttle', () => {

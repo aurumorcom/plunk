@@ -18,6 +18,9 @@ import signale from 'signale';
 
 import {prisma} from '../database/prisma.js';
 import {QueueService, scheduledEmailSweepQueue} from '../services/QueueService.js';
+import {EmailService} from '../services/EmailService.js';
+import {CampaignService} from '../services/CampaignService.js';
+import {WorkflowExecutionService} from '../services/WorkflowExecutionService.js';
 
 /** How late a scheduled email must be before the sweep steps in; its own job normally fires on time */
 const GRACE_MS = 2 * 60 * 1000;
@@ -43,15 +46,20 @@ export async function requeueOverdueScheduledEmails({
     // Requeued rows stay SCHEDULED until the email worker gets to them, so page with a cursor
     // instead of re-reading the head of the due set
     const due = await prisma.email.findMany({
-      where: {status: EmailStatus.SCHEDULED, scheduledFor: {lt: cutoff}},
+      where: {status: EmailStatus.SCHEDULED, scheduledFor: {lt: cutoff}, AND: [
+        {OR: [{requiresAccountSmtp: false}, {workflowExecutionId: null},
+          {workflowExecution: {coldSenderBound: false}}]},
+        {OR: [{requiresAccountSmtp: false}, {campaignId: null},
+          {campaign: {status: 'SENDING' as const, accountBroadcastPausedAt: null}, project: {disabled: false}}]},
+      ]},
       orderBy: [{scheduledFor: 'asc'}, {id: 'asc'}],
       take: batchSize,
       ...(cursor ? {cursor: {id: cursor}, skip: 1} : {}),
-      select: {id: true},
+      select: {id: true, campaignId: true, requiresAccountSmtp: true},
     });
 
     for (const email of due) {
-      await QueueService.requeueScheduledEmail(email.id);
+      await QueueService.requeueScheduledEmail(email.id, Boolean(email.campaignId && email.requiresAccountSmtp));
     }
 
     requeued += due.length;
@@ -66,7 +74,26 @@ export async function requeueOverdueScheduledEmails({
   return requeued;
 }
 
+export async function recoverDueColdWorkflowActions() {
+  const due = await prisma.workflowExecution.findMany({where: {coldPausedAt: null,
+    coldNextActionAt: {lte: new Date()}, status: {in: ['RUNNING', 'WAITING']}, currentStepId: {not: null}},
+  orderBy: [{coldNextActionAt: 'asc'}, {id: 'asc'}], take: 100, select: {id: true, currentStepId: true}});
+  for (const run of due) {
+    if (!run.currentStepId) continue;
+    try {
+      await WorkflowExecutionService.processStepExecution(run.id, run.currentStepId);
+    } catch (error) {
+      signale.error(`[SCHEDULED-EMAIL-SWEEP] Could not recover cadence ${run.id}:`, error);
+    }
+  }
+  return due.length;
+}
+
 async function processSweep(_job: Job<ScheduledEmailSweepJobData>): Promise<{requeued: number}> {
+  const recovered = await EmailService.recoverStaleAccountDispatches();
+  if (recovered) signale.warn(`[SCHEDULED-EMAIL-SWEEP] Classified ${recovered} stale SMTP claims without resending`);
+  await recoverDueColdWorkflowActions();
+  await CampaignService.recoverAccountBroadcasts();
   const requeued = await requeueOverdueScheduledEmails();
 
   if (requeued > 0) {

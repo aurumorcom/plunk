@@ -45,6 +45,9 @@ import {Uploads} from './controllers/Uploads.js';
 import {Mfa} from './controllers/Mfa.js';
 import {Users} from './controllers/Users.js';
 import {Webhooks} from './controllers/Webhooks.js';
+import {EmailAccounts} from './controllers/EmailAccounts.js';
+import {Agents} from './controllers/Agents.js';
+import {Callbacks} from './controllers/Callbacks.js';
 import {Workflows} from './controllers/Workflows.js';
 import {Config} from './controllers/Config.js';
 import {prisma} from './database/prisma.js';
@@ -56,6 +59,7 @@ import {
   cardVerificationSweepQueue,
   emailBodyCleanupQueue,
   idempotencyKeyCleanupQueue,
+  imapReconcileQueue,
   scheduledEmailSweepQueue,
   segmentCountQueue,
   snoozeSweepQueue,
@@ -81,6 +85,12 @@ const server = new (class extends Server {
       next();
     });
 
+    this.app.use('/callbacks', json({
+      limit: '256kb',
+      verify: (req, _res, buffer) => {
+        (req as Request & {rawBody?: Buffer}).rawBody = Buffer.from(buffer);
+      },
+    }));
     this.app.use(json({limit: '50mb'}));
     this.app.use(cookies());
     this.app.use(helmet());
@@ -165,6 +175,9 @@ const server = new (class extends Server {
       new Workflows(),
       new Events(),
       new Config(),
+      new EmailAccounts(),
+      new Agents(),
+      new Callbacks(),
     ]);
 
     this.app.get('/health', (req, res) => {
@@ -602,4 +615,12 @@ void prisma.$connect().then(async () => {
   );
 
   signale.info('[BACKGROUND-JOB] Scheduled email sweep scheduled (BullMQ repeatable job, runs every 5 minutes)');
+
+  if (process.env.EMAIL_ACCOUNT_IMAP_JOBS_ENABLED === 'true') {
+    await imapReconcileQueue.upsertJobScheduler('imap-account-sweep', {every: 60000}, {
+      name: 'sweep-accounts', data: {kind: 'sweep'},
+    });
+  } else {
+    await imapReconcileQueue.removeJobScheduler('imap-account-sweep');
+  }
 });

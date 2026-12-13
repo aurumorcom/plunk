@@ -285,6 +285,50 @@ export class Campaigns {
    * Send or schedule a campaign
    * POST /campaigns/:id/send
    */
+  @Put(':id/account-broadcast')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  private async configureAccountBroadcast(req: Request, res: Response) {
+    const {id} = UtilitySchemas.id.parse(req.params);
+    const config = req.body?.config;
+    const campaign = await CampaignService.configureBroadcast(res.locals.auth.projectId, id!, config);
+    return res.json({success: true, data: campaign});
+  }
+
+  @Get(':id/account-broadcast/preflight')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  private async accountBroadcastPreflight(req: Request, res: Response) {
+    const {id} = UtilitySchemas.id.parse(req.params);
+    return res.json({success: true, data: await CampaignService.broadcastStatus(res.locals.auth.projectId, id!, true)});
+  }
+
+  @Get(':id/account-broadcast')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  private async accountBroadcastStatus(req: Request, res: Response) {
+    const {id} = UtilitySchemas.id.parse(req.params);
+    return res.json({success: true, data: await CampaignService.broadcastStatus(res.locals.auth.projectId, id!)});
+  }
+
+  @Post(':id/account-broadcast/pause')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  private async pauseAccountBroadcast(req: Request, res: Response) {
+    const {id} = UtilitySchemas.id.parse(req.params);
+    const {projectId, userId} = res.locals.auth;
+    return res.json({success: true, data: await CampaignService.controlBroadcast(projectId, id!, 'pause', userId ?? null)});
+  }
+
+  @Post(':id/account-broadcast/resume')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  private async resumeAccountBroadcast(req: Request, res: Response) {
+    const {id} = UtilitySchemas.id.parse(req.params);
+    const {projectId, userId} = res.locals.auth;
+    return res.json({success: true, data: await CampaignService.controlBroadcast(projectId, id!, 'resume', userId ?? null)});
+  }
+
   @Post(':id/send')
   @Middleware([requireAuth, requireEmailVerified])
   @CatchAsync
@@ -328,7 +372,7 @@ export class Campaigns {
     const auth = res.locals.auth;
     const {id} = UtilitySchemas.id.parse(req.params);
 
-    const {campaign, revertPending} = await CampaignService.cancel(auth.projectId, id!);
+    const {campaign, revertPending} = await CampaignService.cancel(auth.projectId, id!, auth.userId ?? null);
 
     return res.json({
       success: true,

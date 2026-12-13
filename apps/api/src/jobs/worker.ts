@@ -25,6 +25,8 @@ import {createDomainVerificationWorker} from './domain-verification-processor.js
 import {createEmailBodyCleanupWorker} from './email-body-cleanup-processor.js';
 import {createEmailWorker} from './email-processor.js';
 import {createImportWorker} from './import-processor.js';
+import {createImapReconcileWorker} from './imap-reconcile-processor.js';
+import {createInboundEmailWorker} from './inbound-email-processor.js';
 import {createMeterWorker} from './meter-processor.js';
 import {createScheduledCampaignWorker} from './scheduled-processor.js';
 import {createSegmentCountWorker} from './segment-count-processor.js';
@@ -59,6 +61,12 @@ async function startWorkers() {
     const scheduledEmailSweepWorker = createScheduledEmailSweepWorker();
     workers.push({name: 'scheduled-email-sweep', worker: scheduledEmailSweepWorker});
     signale.success('[WORKER] Scheduled email sweep worker started');
+
+    if (process.env.EMAIL_ACCOUNT_IMAP_JOBS_ENABLED === 'true') {
+      workers.push({name: 'imap-reconcile', worker: createImapReconcileWorker()});
+      workers.push({name: 'inbound-email', worker: createInboundEmailWorker()});
+      signale.success('[WORKER] IMAP reconciliation and receipt workers started');
+    }
 
     const scheduledWorker = createScheduledCampaignWorker();
     workers.push({name: 'scheduled', worker: scheduledWorker});

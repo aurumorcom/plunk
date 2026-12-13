@@ -723,28 +723,19 @@ describe('BillingLimitService - Critical Enforcement', () => {
         },
       });
 
-      // Create 900 transactional, 50 campaigns, 49 workflows (999 total - under limit)
-      for (let i = 0; i < 900; i++) {
-        await factories.createEmail({
+      // Seed 999 emails in one query; this test measures quota, not insert round trips.
+      await prisma.email.createMany({
+        data: Array.from({length: 999}, (_, index) => ({
           projectId,
           contactId: contact.id,
-          sourceType: EmailSourceType.TRANSACTIONAL,
-        });
-      }
-      for (let i = 0; i < 50; i++) {
-        await factories.createEmail({
-          projectId,
-          contactId: contact.id,
-          sourceType: EmailSourceType.CAMPAIGN,
-        });
-      }
-      for (let i = 0; i < 49; i++) {
-        await factories.createEmail({
-          projectId,
-          contactId: contact.id,
-          sourceType: EmailSourceType.WORKFLOW,
-        });
-      }
+          subject: 'Test Email',
+          body: '<p>Test email body</p>',
+          from: 'test@example.com',
+          status: EmailStatus.PENDING,
+          sourceType:
+            index < 900 ? EmailSourceType.TRANSACTIONAL : index < 950 ? EmailSourceType.CAMPAIGN : EmailSourceType.WORKFLOW,
+        })),
+      });
 
       await BillingLimitService.invalidateCache(projectId);
 

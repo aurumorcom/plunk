@@ -1,0 +1,123 @@
+name: Strict template release benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: 'Label assigned to the designated Linux benchmark runner (no default)'
+        required: true
+        type: string
+      candidate_sha:
+        description: 'Full 40-character commit SHA of the trusted release candidate'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Strict template benchmark
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLUNK_STRICT_TEMPLATE_BENCHMARK: '1'
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      BENCHMARK_RUNNER_LABEL: ${{ inputs.runner_label }}
+    steps:
+      - name: Prepare evidence and validate candidate SHA
+        run: |
+          evidence_dir="$RUNNER_TEMP/strict-template-benchmark-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$evidence_dir"
+          printf 'EVIDENCE_DIR=%s\n' "$evidence_dir" >> "$GITHUB_ENV"
+          if [[ ! "$CANDIDATE_SHA" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo 'candidate_sha must be a full 40-character commit SHA.' >&2
+            exit 1
+          fi
+
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: 'pnpm'
+
+      - name: Record runtime and runner metadata
+        run: |
+          checked_out_sha=$(git rev-parse HEAD)
+          if [[ "$checked_out_sha" != "${CANDIDATE_SHA,,}" ]]; then
+            echo 'Checkout does not match candidate_sha.' >&2
+            exit 1
+          fi
+          {
+            printf 'candidate_sha=%s\n' "$checked_out_sha"
+            printf 'workflow_sha=%s\n' "$GITHUB_WORKFLOW_SHA"
+            printf 'run_id=%s\nrun_attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'runner_label=%s\nrunner_name=%s\nrunner_os=%s\nrunner_arch=%s\n' \
+              "$BENCHMARK_RUNNER_LABEL" "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH"
+            printf 'hosted_image=%s\nhosted_image_version=%s\n' "${ImageOS:-}" "${ImageVersion:-}"
+            printf 'CI=%s\nPLUNK_STRICT_TEMPLATE_BENCHMARK=%s\n' "$CI" "$PLUNK_STRICT_TEMPLATE_BENCHMARK"
+            printf 'node=%s\npnpm=%s\n' "$(node --version)" "$(pnpm --version)"
+            uname -sr
+            lscpu
+          } | tee "$EVIDENCE_DIR/metadata.txt"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run strict template assertions
+        id: assertions
+        run: |
+          status=0
+          pnpm test:run --config test/performance/vitest.template.config.mts --reporter verbose \
+            2>&1 | tee "$EVIDENCE_DIR/benchmark.log" || status=$?
+          printf 'benchmark_pipeline_exit=%s\n' "$status" | tee "$EVIDENCE_DIR/status.txt"
+          if (( status != 0 )); then
+            exit "$status"
+          fi
+          # A successful test run without both strict measurements is not release evidence.
+          grep -F 'required >50000)' "$EVIDENCE_DIR/benchmark.log"
+          grep -F 'required >5000)' "$EVIDENCE_DIR/benchmark.log"
+
+      - name: Record outcome
+        if: ${{ always() }}
+        env:
+          ASSERTIONS_OUTCOME: ${{ steps.assertions.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          mkdir -p "$EVIDENCE_DIR"
+          printf 'assertions_outcome=%s\njob_status_before_upload=%s\n' "$ASSERTIONS_OUTCOME" "$JOB_STATUS" \
+            | tee -a "$EVIDENCE_DIR/status.txt"
+          {
+            echo '### Strict template release benchmark'
+            if [[ "$CANDIDATE_SHA" =~ ^[[:xdigit:]]{40}$ ]]; then
+              printf '\nCandidate: `%s`\n\n' "$CANDIDATE_SHA"
+            fi
+            echo 'Required rates: **>50,000** minimal and **>5,000** realistic renders/s.'
+            echo 'See the evidence artifact for runtime/runner metadata and the full benchmark log (if reached).'
+            printf '\n```text\n'
+            if [[ -f "$EVIDENCE_DIR/benchmark.log" ]]; then
+              grep -F '[PERF]' "$EVIDENCE_DIR/benchmark.log" || true
+            fi
+            cat "$EVIDENCE_DIR/status.txt"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload strict benchmark evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: strict-template-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE_DIR }}/
+          if-no-files-found: error

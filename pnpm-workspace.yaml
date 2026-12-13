@@ -1,0 +1,22 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+nodeLinker: hoisted
+# Preserve lifecycle hooks such as the wiki's prebuild/predev generation.
+enablePrePostScripts: true
+
+onlyBuiltDependencies:
+  - "@prisma/client"
+  - "@prisma/engines"
+  - "@swc/core"
+  - bcrypt
+  - esbuild
+  - prisma
+  - sharp
+  - unrs-resolver
+
+overrides:
+  fumadocs-core: 16.19.9
+  "@types/react": 19.2.7
+  "@types/react-dom": 19.2.3

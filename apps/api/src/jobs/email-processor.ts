@@ -9,7 +9,7 @@
  * job fires, or from the scheduled-email sweep when that job was lost.
  */
 
-import {CampaignStatus, EmailStatus, TemplateType} from '@plunk/db';
+import {CampaignStatus, EmailSourceType, EmailStatus, TemplateType} from '@plunk/db';
 import {isMailboxSimulatorAddress} from '@plunk/shared';
 import type {SendEmailJobData} from '@plunk/types';
 import {type Job, Worker} from 'bullmq';
@@ -97,7 +97,8 @@ export async function processEmailJob(emailId: string): Promise<void> {
       contact: true,
       project: true,
       template: {select: {type: true}},
-      campaign: {select: {type: true, status: true}},
+      campaign: {select: {type: true, status: true, accountBroadcastConfig: true}},
+      workflowExecution: {select: {coldSenderBound: true}},
     },
   });
 
@@ -109,6 +110,49 @@ export async function processEmailJob(emailId: string): Promise<void> {
   // send and nothing to record, so the job is simply done.
   if (!email) {
     signale.warn(`[EMAIL-PROCESSOR] Email ${emailId} no longer exists, skipping`);
+    return;
+  }
+
+  // Cold templates must not reach SES even if a queued message lost its account
+  // relation.
+  const accountBroadcast = email.sourceType === EmailSourceType.CAMPAIGN &&
+    Boolean(email.campaign?.accountBroadcastConfig || email.requiresAccountSmtp);
+  if (accountBroadcast || email.requiresAccountSmtp || email.emailAccountId || email.rfcMessageId || email.template?.type === TemplateType.COLD) {
+    if (email.requiresAccountSmtp && email.status === EmailStatus.SENDING) {
+      await EmailService.recoverAccountDispatch(email.projectId, email.id);
+      return;
+    }
+    if (email.requiresAccountSmtp) {
+      if (email.status !== EmailStatus.PENDING && email.status !== EmailStatus.SCHEDULED) return;
+      const result = await EmailService.dispatchAccountEmail(email.projectId, email.id);
+      const managedCold = email.sourceType === EmailSourceType.WORKFLOW && email.workflowExecution?.coldSenderBound;
+      if (!result.claimed && accountBroadcast && ['CAMPAIGN_PAUSED', 'PROJECT_DISABLED',
+        'SMTP_HEALTH_THRESHOLD', 'EMAIL_ACCOUNT_INELIGIBLE', 'EMAIL_ACCOUNT_OWNER_NOT_MEMBER'].includes(result.reason)) return;
+      if (!result.claimed && managedCold && ['EMAIL_ACCOUNT_INELIGIBLE', 'EMAIL_ACCOUNT_OWNER_NOT_MEMBER',
+        'SMTP_SEND_WINDOW_CLOSED', 'WORKFLOW_EXECUTION_INACTIVE', 'PROJECT_DISABLED', 'SMTP_HEALTH_THRESHOLD'].includes(result.reason)) {
+        // The durable cadence sweep owns the next wake-up for these reversible controls.
+        return;
+      }
+      if (!result.claimed && result.reason === 'EMAIL_ACCOUNT_LIMIT_EXCEEDED') {
+        const now = new Date();
+        const retryAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+        const outsideWindow = email.sourceType === EmailSourceType.WORKFLOW && (!email.smtpWindowClosesAt || email.smtpWindowClosesAt <= retryAt);
+        await prisma.email.updateMany({where: {id: email.id, status: email.status, error: result.reason, sentAt: null},
+          data: outsideWindow && !managedCold ? {status: EmailStatus.FAILED, smtpOutcome: 'BLOCKED'}
+            : {status: EmailStatus.SCHEDULED, scheduledFor: retryAt}});
+      } else if (!result.claimed && !['DISPATCH_NOT_DUE', 'DISPATCH_ALREADY_HANDLED'].includes(result.reason)) {
+        await prisma.email.updateMany({where: {id: email.id, status: email.status, error: result.reason, sentAt: null},
+          data: {status: EmailStatus.FAILED, smtpOutcome: 'BLOCKED'}});
+      }
+      // Definite transient retries are persisted as SCHEDULED; the existing
+      // overdue sweep recovers them even if no delayed job was enqueued.
+      return;
+    }
+    await prisma.email.updateMany({
+      where: {id: emailId, status: {in: [EmailStatus.PENDING, EmailStatus.SCHEDULED]}},
+      data: {status: EmailStatus.FAILED, requiresAccountSmtp: true, error: 'DISPATCH_SOURCE_INVALID'},
+    });
+    signale.warn(`[EMAIL-PROCESSOR] Invalid account-backed dispatch intent; refusing SES fallback for ${emailId}`);
     return;
   }
 

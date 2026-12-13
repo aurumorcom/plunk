@@ -1,4 +1,5 @@
-import fs from 'fs';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {generateFiles} from 'fumadocs-openapi';
 import {createOpenAPI} from 'fumadocs-openapi/server';
@@ -23,7 +24,7 @@ try {
 
   const generated = fs
     .readdirSync('./content/docs/api-reference', {recursive: true})
-    .filter(f => f.toString().endsWith('.mdx') && f.toString().includes('/'));
+    .filter(file => file.endsWith('.mdx') && path.dirname(file) !== '.');
 
   if (generated.length === 0) {
     console.error('No endpoint pages were generated. Check the OpenAPI spec.');

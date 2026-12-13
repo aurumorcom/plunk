@@ -17,10 +17,10 @@ Send your key as a bearer token in the `Authorization` header:
 Authorization: Bearer sk_your_secret_key
 ```
 
-| Key    | Prefix | Works with                    | Use it from         |
-| ------ | ------ | ----------------------------- | ------------------- |
-| Secret | `sk_`  | Every endpoint but `/v1/track` | Your server only    |
-| Public | `pk_`  | `POST /v1/track` only         | Browsers and apps   |
+| Key    | Prefix | Works with                     | Use it from       |
+| ------ | ------ | ------------------------------ | ----------------- |
+| Secret | `sk_`  | Every endpoint but `/v1/track` | Your server only  |
+| Public | `pk_`  | `POST /v1/track` only          | Browsers and apps |
 
 The project is derived from the key, so requests never carry a project ID. See [API keys](/api-keys) for rotation and revocation.
 
@@ -46,7 +46,7 @@ async function sendEmail(to: string, subject: string, body: string) {
   const response = await fetch('{{API_URL}}/v1/send', {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${process.env.PLUNK_SECRET_KEY}`,
+      'Authorization': `Bearer ${process.env.PLUNK_SECRET_KEY}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({to, subject, body}),
@@ -120,10 +120,10 @@ Most list endpoints page with a cursor:
 GET /contacts?limit=100&cursor=abc123
 ```
 
-| Parameter | Description                                                  |
-| --------- | ------------------------------------------------------------ |
-| `limit`   | Items per page. Defaults to 20, at most 100.                 |
-| `cursor`  | The `cursor` value from the previous response.               |
+| Parameter | Description                                    |
+| --------- | ---------------------------------------------- |
+| `limit`   | Items per page. Defaults to 20, at most 100.   |
+| `cursor`  | The `cursor` value from the previous response. |
 
 ```json
 {
@@ -140,13 +140,17 @@ A few endpoints, such as `GET /segments/:id/contacts`, page by number instead, w
 
 ## Rate limits
 
-| Limit         | Value                                                     |
-| ------------- | --------------------------------------------------------- |
-| API requests  | 1,000 requests per minute per project                     |
-| Email sending | Throttled per project to protect deliverability           |
-| Bulk work     | Queued and processed in the background                    |
+| Limit         | Value                                           |
+| ------------- | ----------------------------------------------- |
+| API requests  | 1,000 requests per minute per project           |
+| Email sending | Throttled per project to protect deliverability |
+| Bulk work     | Queued and processed in the background          |
 
 Requests over the limit get `429 Too Many Requests`.
+
+## Project integration routes
+
+This reference is generated from the public `/v1` OpenAPI contract. Project-scoped EmailAccount, Agent, workflow cold-send, campaign account-broadcast and signed callback routes use different authentication boundaries and are intentionally documented separately: [Project email integrations](/api-reference/project-email-integrations).
 
 ## Where to go next
 

@@ -1,6 +1,7 @@
-import type {Campaign, Contact} from '@plunk/db';
+import type {Campaign, CampaignGeneration, Contact} from '@plunk/db';
+import {randomUUID} from 'node:crypto';
 import {CampaignAudienceType, CampaignStatus, EmailSourceType, EmailStatus, Prisma, TemplateType} from '@plunk/db';
-import {compileTemplate} from '@plunk/shared';
+import {CampaignAccountBroadcastSchema, compileTemplate} from '@plunk/shared';
 import type {
   CampaignListResponse,
   CampaignRecipient,
@@ -19,6 +20,7 @@ import {HttpException} from '../exceptions/index.js';
 import type {ListSort} from '../utils/listSort.js';
 import {buildEmailFieldsUpdate} from '../utils/modelUpdate.js';
 
+import {AgentService, type AgentCallback, type AgentContent} from './AgentService.js';
 import {BillingLimitService} from './BillingLimitService.js';
 import {DomainService} from './DomainService.js';
 import {buildEmailHeaders, classifyEmail} from './EmailHeaderService.js';
@@ -27,10 +29,16 @@ import {NtfyService} from './NtfyService.js';
 import {QueueService} from './QueueService.js';
 import {SegmentService} from './SegmentService.js';
 import {Keys} from './keys.js';
-import {DASHBOARD_URI, STRIPE_ENABLED} from '../app/constants.js';
+import {AGENTS_ENABLED, DASHBOARD_URI, STRIPE_ENABLED} from '../app/constants.js';
 import {sendRawEmail} from './SESService.js';
 
 const BATCH_SIZE = 500; // Number of emails to process per batch
+const BROADCAST_PAGE = 20;
+const BROADCAST_BACKOFF = 5 * 60_000;
+const MAX_GENERATION_ATTEMPTS = 3;
+export type AccountBroadcastConfig = ReturnType<typeof CampaignAccountBroadcastSchema.parse>;
+const senderIds = ({sender}: AccountBroadcastConfig) => sender.mode === 'FIXED' ? [sender.emailAccountId] : sender.emailAccountIds;
+const broadcastActive: CampaignStatus[] = [CampaignStatus.SCHEDULED, CampaignStatus.SENDING];
 
 /**
  * Statuses a campaign may be archived from.
@@ -47,6 +55,363 @@ const ARCHIVABLE_STATUSES: readonly CampaignStatus[] = [
 ];
 
 export class CampaignService {
+  private static async lockBroadcast(tx: Prisma.TransactionClient, projectId: string, id: string) {
+    await tx.$queryRaw`SELECT id FROM campaigns WHERE id = ${id} AND "projectId" = ${projectId} FOR UPDATE`;
+    const campaign = await tx.campaign.findFirst({where: {id, projectId}, include: {generation: true, project: {select: {disabled: true}}}});
+    if (!campaign) throw new HttpException(404, 'Campaign not found');
+    return campaign;
+  }
+
+  private static async broadcastReferences(db: Prisma.TransactionClient, projectId: string, config: AccountBroadcastConfig) {
+    const ids = senderIds(config);
+    const accounts = await db.emailAccount.findMany({where: {id: {in: ids}, projectId, domain: {projectId},
+      user: {memberships: {some: {projectId}}}}, select: {id: true}});
+    if (accounts.length !== ids.length) throw new HttpException(400, 'INVALID_CAMPAIGN_SENDER_REFERENCE');
+    if (config.content.mode === 'AGENT' && !await db.agent.findFirst({where: {id: config.content.agentId, projectId}, select: {id: true}})) {
+      throw new HttpException(400, 'INVALID_CAMPAIGN_AGENT_REFERENCE');
+    }
+  }
+
+  public static async configureBroadcast(projectId: string, id: string, input: unknown) {
+    const config = CampaignAccountBroadcastSchema.nullable().parse(input);
+    return prisma.$transaction(async tx => {
+      const campaign = await this.lockBroadcast(tx, projectId, id);
+      if (campaign.status !== 'DRAFT' || campaign.archived) throw new HttpException(409, 'CAMPAIGN_CONFIG_LOCKED');
+      if (config) {
+        if (campaign.type !== 'MARKETING') throw new HttpException(400, 'ACCOUNT_BROADCAST_REQUIRES_MARKETING');
+        await this.broadcastReferences(tx, projectId, config);
+      }
+      return tx.campaign.update({where: {id, projectId}, data: {accountBroadcastConfig: config ?? Prisma.DbNull}});
+    });
+  }
+
+  private static async broadcastSenders(db: Prisma.TransactionClient, projectId: string, config: AccountBroadcastConfig, now: Date) {
+    const day = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const ids = senderIds(config);
+    const [accounts, usage] = await Promise.all([
+      db.emailAccount.findMany({where: {id: {in: ids}, projectId}, select: {
+        id: true, userId: true, domainId: true, from: true, fromName: true, replyTo: true, dailyLimit: true, status: true,
+        smtpVerifiedAt: true, smtpAuthorizedAt: true, inboundEnabled: true, imapVerifiedAt: true,
+        domain: {select: {projectId: true, domain: true, verified: true, accountSmtpPausedAt: true}},
+        user: {select: {memberships: {where: {projectId}, select: {userId: true}}}},
+      }}),
+      db.email.groupBy({by: ['emailAccountId'], where: {projectId, emailAccountId: {in: ids}, OR: [
+        {sentAt: {gte: day}}, {status: 'SENDING'}, {smtpOutcome: 'CLOSED_UNKNOWN', smtpSubmissionStartedAt: {gte: day}},
+        {requiresAccountSmtp: true, status: {in: ['PENDING', 'SCHEDULED']}, OR: [{scheduledFor: null}, {scheduledFor: {lte: now}}]},
+      ]}, _count: {_all: true}}),
+    ]);
+    const usable = new Set((await db.emailAccount.findMany({where: {id: {in: ids}, projectId,
+      smtpCredentialCiphertext: {not: null}, smtpConfig: {not: Prisma.DbNull}}, select: {id: true}})).map(a => a.id));
+    const counts = new Map(usage.map(row => [row.emailAccountId, row._count._all]));
+    const health = await EmailService.accountSubmissionHealth(db, projectId, accounts, now);
+    return accounts.map(account => {
+      const load = counts.get(account.id) ?? 0;
+      const remaining = Math.max(0, (account.dailyLimit ?? 40) - load);
+      const reason = account.domain.projectId !== projectId || !account.user.memberships.length ? 'INVALID_CAMPAIGN_SENDER_REFERENCE'
+        : account.status !== 'ACTIVE' || account.domain.accountSmtpPausedAt || !account.domain.verified ||
+          !account.smtpVerifiedAt || !account.smtpAuthorizedAt || !usable.has(account.id) ||
+          (account.inboundEnabled && !account.imapVerifiedAt) || account.from.split('@').pop() !== account.domain.domain.toLowerCase()
+          ? 'EMAIL_ACCOUNT_INELIGIBLE' : health.has(account.id) ? 'SMTP_HEALTH_THRESHOLD'
+            : remaining === 0 ? 'EMAIL_ACCOUNT_LIMIT_EXCEEDED' : null;
+      return {account, load, remaining, reason};
+    });
+  }
+
+  public static async broadcastStatus(projectId: string, id: string, preflight = false) {
+    const campaign = await prisma.campaign.findFirst({where: {id, projectId}, include: {project: {select: {disabled: true}},
+      generation: {select: {outcome: true, reason: true, attempts: true, deadline: true, completedAt: true}}}});
+    if (!campaign) throw new HttpException(404, 'Campaign not found');
+    const config = CampaignAccountBroadcastSchema.safeParse(campaign.accountBroadcastConfig);
+    if (!config.success) throw new HttpException(409, 'ACCOUNT_BROADCAST_NOT_CONFIGURED');
+    const selected = preflight ? await this.broadcastSenders(prisma, projectId, config.data, new Date()) : [];
+    const senders = preflight ? senderIds(config.data).map(emailAccountId => {
+      const sender = selected.find(entry => entry.account.id === emailAccountId);
+      return {emailAccountId, remaining: sender?.remaining ?? 0, reason: sender ? sender.reason : 'INVALID_CAMPAIGN_SENDER_REFERENCE'};
+    }) : undefined;
+    const outcomes = await prisma.email.groupBy({by: ['status', 'smtpOutcome', 'error'], where: {campaignId: id, projectId}, _count: {_all: true}});
+    const agentReady = config.data.content.mode !== 'AGENT' || (AGENTS_ENABLED && Boolean(await prisma.agent.findFirst({
+      where: {id: config.data.content.agentId, projectId}, select: {id: true},
+    })));
+    const recipients = preflight ? await this.getRecipientCount(projectId, campaign) : campaign.totalRecipients;
+    return {status: campaign.status, pausedAt: campaign.accountBroadcastPausedAt, reason: campaign.accountBroadcastReason,
+      nextAt: campaign.accountBroadcastNextAt, fanoutDone: campaign.accountBroadcastFanoutDone, skipped: campaign.accountBroadcastSkipped,
+      generation: campaign.generation, config: config.data, senders, outcomes,
+      recipients,
+      ready: preflight ? recipients > 0 && !campaign.archived && !['SENT', 'CANCELLED'].includes(campaign.status) &&
+        !campaign.project.disabled && !campaign.accountBroadcastPausedAt && agentReady &&
+        senders!.every(sender => sender.reason !== 'INVALID_CAMPAIGN_SENDER_REFERENCE') && senders!.some(sender => !sender.reason) &&
+        (config.data.content.mode === 'STATIC' || ['GENERATED', 'FALLBACK'].includes(campaign.generation?.outcome ?? '')) : undefined,
+      generationNeeded: config.data.content.mode === 'AGENT' && !campaign.generation,
+      agentReady, projectDisabled: campaign.project.disabled};
+  }
+
+  private static async armBroadcast(projectId: string, id: string, recipientCount: number, at: Date) {
+    await prisma.$transaction(async tx => {
+      const campaign = await this.lockBroadcast(tx, projectId, id);
+      if ((campaign.status !== 'DRAFT' && campaign.status !== 'SCHEDULED') || campaign.archived) {
+        throw new HttpException(409, 'CAMPAIGN_INACTIVE');
+      }
+      const config = CampaignAccountBroadcastSchema.parse(campaign.accountBroadcastConfig);
+      if (campaign.type !== 'MARKETING' || campaign.project.disabled || campaign.accountBroadcastPausedAt) {
+        throw new HttpException(409, 'CAMPAIGN_INACTIVE');
+      }
+      await this.broadcastReferences(tx, projectId, config);
+      if (config.content.mode === 'AGENT' && config.content.fallback === 'STATIC') AgentService.validateContent(campaign.subject, campaign.body);
+      await tx.campaign.update({where: {id, projectId}, data: {status: 'SCHEDULED', scheduledFor: at,
+        accountBroadcastNextAt: at, totalRecipients: recipientCount}});
+    });
+    if (at <= new Date()) await QueueService.queueCampaignBatch({campaignId: id, batchNumber: 1, offset: 0, limit: BROADCAST_PAGE})
+      .catch(() => signale.warn(`[CAMPAIGN] Broadcast ${id} wake-up will be recovered by sweep`));
+    else await QueueService.scheduleCampaign(id, at)
+      .catch(() => signale.warn(`[CAMPAIGN] Broadcast ${id} schedule will be recovered by sweep`));
+    return this.get(projectId, id);
+  }
+
+  public static async controlBroadcast(projectId: string, id: string, action: 'pause' | 'resume' | 'cancel', actorUserId: string | null) {
+    return prisma.$transaction(async tx => {
+      const campaign = await this.lockBroadcast(tx, projectId, id);
+      if (!campaign.accountBroadcastConfig || !broadcastActive.includes(campaign.status)) throw new HttpException(409, 'CAMPAIGN_INACTIVE');
+      const now = new Date();
+      if (action === 'resume' && campaign.generation?.outcome === 'FAILED') throw new HttpException(409, 'CAMPAIGN_GENERATION_TERMINAL');
+      if (action === 'pause') {
+        await tx.email.updateMany({where: {projectId, campaignId: id, requiresAccountSmtp: true,
+          status: 'SENDING', smtpOutcome: 'CLAIMED', smtpSubmissionStartedAt: null},
+        data: {status: 'SCHEDULED', smtpOutcome: 'BLOCKED', error: 'CAMPAIGN_PAUSED'}});
+      }
+      if (action === 'cancel') {
+        await tx.campaignGeneration.updateMany({where: {campaignId: id, outcome: 'PENDING'},
+          data: {outcome: 'CANCELLED', reason: 'CAMPAIGN_CANCELLED', completedAt: now}});
+        await tx.email.updateMany({where: {projectId, campaignId: id, requiresAccountSmtp: true, sentAt: null,
+          OR: [{status: {in: ['PENDING', 'SCHEDULED']}}, {status: 'SENDING', smtpOutcome: 'CLAIMED', smtpSubmissionStartedAt: null}]},
+        data: {status: 'FAILED', smtpOutcome: 'BLOCKED', error: 'CAMPAIGN_CANCELLED'}});
+      }
+      await tx.event.create({data: {projectId, name: `campaign.account-broadcast.${action}`, data: {campaignId: id, actorUserId}}});
+      return tx.campaign.update({where: {id, projectId}, data: action === 'cancel'
+        ? {status: 'CANCELLED', accountBroadcastNextAt: null, accountBroadcastReason: 'CAMPAIGN_CANCELLED',
+          sentCount: await tx.email.count({where: {projectId, campaignId: id, sentAt: {not: null}}})}
+        : {accountBroadcastPausedAt: action === 'pause' ? now : null,
+          accountBroadcastReason: action === 'pause' ? 'CAMPAIGN_PAUSED' : null,
+          accountBroadcastNextAt: action === 'pause' ? null : new Date(Math.max(now.getTime(), campaign.scheduledFor?.getTime() ?? 0))}});
+    });
+  }
+  private static async finishGeneration(tx: Prisma.TransactionClient, campaign: Awaited<ReturnType<typeof CampaignService.lockBroadcast>>,
+    generation: CampaignGeneration, config: AccountBroadcastConfig, reason: string | null, content: AgentContent | null, eventId?: string) {
+    let outcome: 'GENERATED' | 'FALLBACK' | 'FAILED' = content ? 'GENERATED' : 'FAILED';
+    if (!content && config.content.mode === 'AGENT' && config.content.fallback === 'STATIC') {
+      try {
+        content = AgentService.validateContent(campaign.subject, campaign.body);
+        outcome = 'FALLBACK';
+      } catch {
+        reason = 'CAMPAIGN_FALLBACK_INVALID';
+      }
+    }
+    const now = new Date();
+    await tx.campaignGeneration.update({where: {campaignId: generation.campaignId}, data: {
+      outcome, reason, eventId, completedAt: now, subject: content?.subject, body: content?.body,
+    }});
+    await tx.campaign.update({where: {id: campaign.id}, data: {accountBroadcastReason: campaign.accountBroadcastPausedAt && outcome !== 'FAILED' ? 'CAMPAIGN_PAUSED' : reason,
+      accountBroadcastPausedAt: outcome === 'FAILED' ? now : campaign.accountBroadcastPausedAt,
+      accountBroadcastNextAt: outcome === 'FAILED' || campaign.accountBroadcastPausedAt ? null : now}});
+  }
+
+  public static async acceptGenerationCallback(generation: CampaignGeneration, payload: AgentCallback, content: AgentContent | null) {
+    const {campaignId} = generation;
+    const parent = await prisma.campaign.findUnique({where: {id: campaignId}, select: {projectId: true}});
+    if (!parent) throw new HttpException(404, 'Callback token not found');
+    const acknowledged = await prisma.$transaction(async tx => {
+      const campaign = await this.lockBroadcast(tx, parent.projectId, campaignId);
+      const current = campaign.generation;
+      if (!current || current.tokenHash !== generation.tokenHash || current.invocationKey !== payload.idempotencyKey) {
+        throw new HttpException(403, 'INVALID_CAMPAIGN_CALLBACK');
+      }
+      const reason = content ? null : payload.type === 'cancelled' ? 'AGENT_CANCELLED' : 'AGENT_GENERATION_FAILED';
+      if (current.outcome !== 'PENDING') {
+        if (current.eventId === payload.eventId && (content
+          ? current.outcome === 'GENERATED' && current.subject === content.subject && current.body === content.body
+          : current.reason === reason)) return {acknowledged: true, duplicate: true};
+        throw new HttpException(409, 'CAMPAIGN_GENERATION_TERMINAL');
+      }
+      const config = CampaignAccountBroadcastSchema.safeParse(campaign.accountBroadcastConfig);
+      if (!config.success || config.data.content.mode !== 'AGENT' || config.data.content.agentId !== current.agentId ||
+        campaign.project.disabled || campaign.status !== 'SENDING' || current.deadline <= new Date() ||
+        !await tx.agent.findFirst({where: {id: current.agentId, projectId: parent.projectId}, select: {id: true}})) {
+        throw new HttpException(409, 'CAMPAIGN_CALLBACK_NOT_ACTIVE');
+      }
+      await this.finishGeneration(tx, campaign, current, config.data, reason, content, payload.eventId);
+      return {acknowledged: true};
+    });
+    // The sweep owns continuation; neither a queue outage nor an SMTP outcome changes the acknowledgment.
+    return acknowledged;
+  }
+
+  public static async advanceBroadcast(projectId: string, id: string) {
+    const action = await prisma.$transaction(async tx => {
+      const campaign = await this.lockBroadcast(tx, projectId, id);
+      const now = new Date();
+      if (!broadcastActive.includes(campaign.status) || campaign.accountBroadcastPausedAt ||
+        !campaign.accountBroadcastNextAt || campaign.accountBroadcastNextAt > now) return;
+      const update = (data: Prisma.CampaignUpdateInput) => tx.campaign.update({where: {id, projectId}, data});
+      const defer = (reason: string) => update({accountBroadcastReason: reason, accountBroadcastNextAt: new Date(+now + BROADCAST_BACKOFF)});
+      const suspend = (reason: string) => update({accountBroadcastReason: reason, accountBroadcastPausedAt: now, accountBroadcastNextAt: null});
+      if (campaign.project.disabled) {
+        await defer('PROJECT_DISABLED');
+        return;
+      }
+      const parsed = CampaignAccountBroadcastSchema.safeParse(campaign.accountBroadcastConfig);
+      if (!parsed.success || campaign.type !== 'MARKETING') {
+        await suspend('INVALID_ACCOUNT_BROADCAST_CONFIG');
+        return;
+      }
+      const config = parsed.data;
+      const generation = campaign.generation;
+      if (campaign.status === 'SCHEDULED') await update({status: 'SENDING', sentAt: now});
+      if (config.content.mode === 'AGENT' && (!generation || generation.outcome === 'PENDING')) {
+        const agent = AGENTS_ENABLED ? await tx.agent.findFirst({where: {projectId, id: config.content.agentId}}) : null;
+        if (!agent || (generation && generation.agentId !== agent.id)) {
+          if (generation) await this.finishGeneration(tx, campaign, generation, config, 'AGENT_NOT_AVAILABLE', null);
+          else await suspend('AGENT_NOT_AVAILABLE');
+          return;
+        }
+        if (generation && generation.deadline <= now) {
+          await this.finishGeneration(tx, campaign, generation, config, 'AGENT_TIMED_OUT', null);
+          return;
+        }
+        const invocationKey = generation?.invocationKey ?? randomUUID();
+        const proof = AgentService.callbackCredential('campaign-generation', projectId, invocationKey);
+        const deadline = generation?.deadline ?? new Date(+now + agent.timeoutSeconds * 1000);
+        const attempts = (generation?.attempts ?? 0) + 1;
+        if (attempts > MAX_GENERATION_ATTEMPTS) {
+          // A final worker may have died after posting. Honor the original callback deadline.
+          await update({accountBroadcastNextAt: deadline});
+          return;
+        }
+        const timeoutMs = Math.min(10_000, +deadline - +now);
+        if (generation) await tx.campaignGeneration.update({where: {campaignId: id}, data: {attempts}});
+        else await tx.campaignGeneration.create({data: {campaignId: id, agentId: agent.id, invocationKey,
+          tokenHash: proof.hash, deadline, attempts}});
+        await update({accountBroadcastNextAt: new Date(Math.min(+deadline, +now + timeoutMs + 5000))});
+        return {agent, invocationKey, token: proof.token, timeoutMs, attempts, name: campaign.name, description: campaign.description};
+      }
+      if (config.content.mode === 'AGENT' && (!generation || !['GENERATED', 'FALLBACK'].includes(generation.outcome) ||
+        !generation.subject || !generation.body || generation.agentId !== config.content.agentId)) {
+        await suspend('CAMPAIGN_CONTENT_NOT_READY');
+        return;
+      }
+      if (campaign.accountBroadcastFanoutDone) {
+        const waiting = await tx.email.findFirst({where: {campaignId: id, projectId, status: {in: ['PENDING', 'SCHEDULED', 'SENDING']}}, select: {id: true}});
+        if (waiting) await update({accountBroadcastNextAt: new Date(+now + BROADCAST_BACKOFF)});
+        else await update({status: 'SENT', accountBroadcastNextAt: null, accountBroadcastReason: null,
+          sentCount: await tx.email.count({where: {campaignId: id, projectId, sentAt: {not: null}}})});
+        return;
+      }
+      const where = await this.buildRecipientWhereAsync(projectId, campaign);
+      const contacts = await tx.contact.findMany({where: {AND: [where, {projectId, ...(campaign.accountBroadcastCursor ?
+        {id: {gt: campaign.accountBroadcastCursor}} : {})}]}, orderBy: {id: 'asc'}, take: BROADCAST_PAGE});
+      const senders = await this.broadcastSenders(tx, projectId, config, now);
+      if (senders.length !== senderIds(config).length || senders.some(sender => sender.reason === 'INVALID_CAMPAIGN_SENDER_REFERENCE')) {
+        await suspend('INVALID_CAMPAIGN_SENDER_REFERENCE');
+        return;
+      }
+      const members = new Set((await tx.membership.findMany({where: {projectId, userId: {in: contacts.flatMap(c => c.userId ?? [])}},
+        select: {userId: true}})).map(m => m.userId));
+      let cursor = campaign.accountBroadcastCursor;
+      let skipped = 0;
+      let deferReason: string | null = null;
+      const emailIds: string[] = [];
+      const staticCopy = config.content.mode === 'STATIC' ? {subject: compileTemplate(campaign.subject), body: compileTemplate(campaign.body)} : null;
+      for (const contact of contacts) {
+        if (!contact.subscribed || await tx.email.findFirst({where: {projectId, contactId: contact.id,
+          OR: [{bouncedAt: {not: null}}, {complainedAt: {not: null}}]}, select: {id: true}})) {
+          skipped++;
+          cursor = contact.id;
+          continue;
+        }
+        const owner = contact.userId && members.has(contact.userId) ? contact.userId : null;
+        const candidates = senders.filter(s => !owner || s.account.userId === owner);
+        if (!candidates.length) {
+          skipped++;
+          cursor = contact.id;
+          continue;
+        }
+        const sender = candidates.filter(s => !s.reason && s.remaining > 0)
+          .sort((a, b) => a.load - b.load || a.account.id.localeCompare(b.account.id))[0];
+        if (!sender) {
+          deferReason = candidates.some(s => !s.reason || s.reason === 'EMAIL_ACCOUNT_LIMIT_EXCEEDED')
+            ? 'EMAIL_ACCOUNT_LIMIT_EXCEEDED' : candidates.some(s => s.reason === 'SMTP_HEALTH_THRESHOLD')
+              ? 'SMTP_HEALTH_THRESHOLD' : 'EMAIL_ACCOUNT_INELIGIBLE';
+          break;
+        }
+        const {account} = sender;
+        const data = contact.data && typeof contact.data === 'object' && !Array.isArray(contact.data) ? contact.data : {};
+        const variables = {...data, data, id: contact.id, email: contact.email,
+          unsubscribeUrl: `${DASHBOARD_URI}/unsubscribe/${contact.id}`, subscribeUrl: `${DASHBOARD_URI}/subscribe/${contact.id}`,
+          manageUrl: `${DASHBOARD_URI}/manage/${contact.id}`};
+        let copy: AgentContent;
+        try {
+          copy = staticCopy ? AgentService.validateContent(staticCopy.subject.render(variables), staticCopy.body.render(variables))
+            : {subject: generation!.subject!, body: generation!.body!};
+        } catch {
+          skipped++;
+          cursor = contact.id;
+          continue;
+        }
+        const email = await tx.email.create({data: {projectId, campaignId: id, contactId: contact.id, ...copy,
+          sourceType: 'CAMPAIGN', status: 'SCHEDULED', scheduledFor: now, requiresAccountSmtp: true,
+          emailAccountId: account.id, campaignSenderAccountId: account.id,
+          from: account.from, fromName: account.fromName, replyTo: account.replyTo}, select: {id: true}});
+        emailIds.push(email.id);
+        cursor = contact.id;
+        sender.remaining--;
+        sender.load++;
+      }
+      const done = !deferReason && contacts.length < BROADCAST_PAGE;
+      await update({accountBroadcastCursor: cursor, accountBroadcastSkipped: {increment: skipped}, accountBroadcastFanoutDone: done,
+        accountBroadcastReason: deferReason, accountBroadcastNextAt: new Date(+now + (deferReason ? BROADCAST_BACKOFF : 0)),
+        ...(done ? {totalRecipients: await tx.email.count({where: {campaignId: id, projectId}})} : {})});
+      return {emailIds, nextCursor: !done && !deferReason ? cursor : null};
+    });
+    if (action?.emailIds) {
+      for (const emailId of action.emailIds) await QueueService.requeueScheduledEmail(emailId, true).catch(() => {
+        signale.warn(`[CAMPAIGN] Broadcast email ${emailId} queue handoff will be recovered by sweep`);
+      });
+      if (action.nextCursor) await QueueService.queueCampaignBatch({campaignId: id, batchNumber: 1, offset: 0, limit: BROADCAST_PAGE},
+        `account-broadcast-${id}-${action.nextCursor}`).catch(() => {
+        signale.warn(`[CAMPAIGN] Broadcast ${id} fan-out will be recovered by sweep`);
+      });
+    }
+    if (action?.agent) {
+      const result = await AgentService.postInvocation(action.agent, {idempotencyKey: action.invocationKey, token: action.token,
+        timeoutMs: action.timeoutMs, context: {campaign: {id, name: action.name, description: action.description}},
+        metadata: {scope: 'campaign-generation', campaignId: id}});
+      await prisma.$transaction(async tx => {
+        const campaign = await this.lockBroadcast(tx, projectId, id);
+        const generation = campaign.generation;
+        if (!generation || generation.invocationKey !== action.invocationKey || generation.attempts !== action.attempts ||
+          generation.outcome !== 'PENDING' || campaign.status !== 'SENDING' || campaign.accountBroadcastPausedAt) return;
+        const config = CampaignAccountBroadcastSchema.parse(campaign.accountBroadcastConfig);
+        if (generation.deadline <= new Date() || result === 'REJECTED') {
+          await this.finishGeneration(tx, campaign, generation, config,
+            generation.deadline <= new Date() ? 'AGENT_TIMED_OUT' : 'AGENT_TRIGGER_REJECTED', null);
+        } else if (result === 'ACCEPTED' || action.attempts === MAX_GENERATION_ATTEMPTS) {
+          await tx.campaign.update({where: {id}, data: {accountBroadcastNextAt: generation.deadline}});
+        }
+      });
+    }
+  }
+
+  public static async recoverAccountBroadcasts() {
+    const due = await prisma.campaign.findMany({where: {accountBroadcastNextAt: {lte: new Date()},
+      accountBroadcastPausedAt: null, status: {in: broadcastActive}}, orderBy: [{accountBroadcastNextAt: 'asc'}, {id: 'asc'}],
+    take: 20, select: {id: true, projectId: true}});
+    // Bounded parallelism lets a slow external invocation coexist with other campaigns.
+    for (let index = 0; index < due.length; index += 4) {
+      await Promise.all(due.slice(index, index + 4).map(campaign => this.advanceBroadcast(campaign.projectId, campaign.id).catch(() => {
+        signale.warn(`[CAMPAIGN] Could not advance account broadcast ${campaign.id}; sweep will retry`);
+      })));
+    }
+    return due.length;
+  }
+
   public static async create(projectId: string, data: CreateCampaignData): Promise<Campaign> {
     if (data.audienceType === CampaignAudienceType.SEGMENT) {
       if (!data.segmentId) {
@@ -111,6 +476,10 @@ export class CampaignService {
     if (campaign.status !== CampaignStatus.DRAFT && campaign.status !== CampaignStatus.SCHEDULED) {
       throw new HttpException(400, 'Cannot update campaign that is sending or has been sent');
     }
+    if (campaign.accountBroadcastConfig && campaign.status !== 'DRAFT') throw new HttpException(409, 'CAMPAIGN_CONFIG_LOCKED');
+    if (campaign.accountBroadcastConfig && data.type && data.type !== 'MARKETING') {
+      throw new HttpException(400, 'ACCOUNT_BROADCAST_REQUIRES_MARKETING');
+    }
 
     const updateData: Prisma.CampaignUpdateInput = buildEmailFieldsUpdate(data) as Prisma.CampaignUpdateInput;
 
@@ -150,7 +519,8 @@ export class CampaignService {
     }
 
     const updatedCampaign = await prisma.campaign.update({
-      where: {id: campaignId},
+      where: {id: campaignId, projectId, status: campaign.status,
+        ...(campaign.status === 'SCHEDULED' ? {accountBroadcastConfig: {equals: Prisma.DbNull}} : {})},
       data: updateData,
     });
 
@@ -455,6 +825,7 @@ export class CampaignService {
         fromName: campaign.fromName,
         replyTo: campaign.replyTo,
         type: campaign.type,
+        ...(campaign.accountBroadcastConfig ? {accountBroadcastConfig: CampaignAccountBroadcastSchema.parse(campaign.accountBroadcastConfig)} : {}),
         audienceType: campaign.audienceType,
         audienceCondition: campaign.audienceCondition as Prisma.InputJsonValue,
         segmentId: campaign.segmentId,
@@ -509,13 +880,18 @@ export class CampaignService {
       }
     }
 
+    if (campaign.accountBroadcastConfig) {
+      if (scheduledFor && scheduledFor <= new Date()) throw new HttpException(400, 'Scheduled time must be in the future');
+      return this.armBroadcast(projectId, campaignId, recipientCount, scheduledFor ?? new Date());
+    }
+
     if (scheduledFor) {
       if (scheduledFor.getTime() <= Date.now()) {
         throw new HttpException(400, 'Scheduled time must be in the future');
       }
 
       const updatedCampaign = await prisma.campaign.update({
-        where: {id: campaignId},
+        where: {id: campaignId, projectId, accountBroadcastConfig: {equals: Prisma.DbNull}},
         data: {
           status: CampaignStatus.SCHEDULED,
           scheduledFor,
@@ -551,6 +927,10 @@ export class CampaignService {
    */
   public static async startSending(projectId: string, campaignId: string, recipientCount?: number): Promise<void> {
     const campaign = await this.get(projectId, campaignId);
+    if (campaign.accountBroadcastConfig) {
+      await this.advanceBroadcast(projectId, campaignId);
+      return;
+    }
 
     if (
       campaign.status !== CampaignStatus.DRAFT &&
@@ -565,7 +945,7 @@ export class CampaignService {
     }
 
     const updatedCampaign = await prisma.campaign.update({
-      where: {id: campaignId},
+      where: {id: campaignId, projectId, accountBroadcastConfig: {equals: Prisma.DbNull}},
       data: {
         status: CampaignStatus.SENDING,
         totalRecipients: recipientCount,
@@ -612,6 +992,7 @@ export class CampaignService {
       throw new HttpException(404, 'Campaign not found');
     }
 
+    if (campaign.accountBroadcastConfig) return this.advanceBroadcast(campaign.projectId, campaignId);
     if (campaign.status !== CampaignStatus.SENDING) {
       signale.warn(`[CAMPAIGN] Campaign ${campaignId} is not in SENDING status, skipping batch ${batchNumber}`);
       return;
@@ -887,12 +1268,13 @@ export class CampaignService {
         name: true,
         status: true,
         totalRecipients: true,
+        accountBroadcastConfig: true,
         projectId: true,
         project: {select: {name: true}},
       },
     });
 
-    if (!campaign || campaign.status !== CampaignStatus.SENDING) {
+    if (!campaign || campaign.status !== CampaignStatus.SENDING || campaign.accountBroadcastConfig) {
       return;
     }
 
@@ -1019,8 +1401,11 @@ export class CampaignService {
   public static async cancel(
     projectId: string,
     campaignId: string,
+    actorUserId: string | null = null,
   ): Promise<{campaign: Campaign; revertPending: boolean}> {
     const campaign = await this.get(projectId, campaignId);
+    if (campaign.accountBroadcastConfig) return {campaign: campaign.status === 'CANCELLED' ? campaign :
+      await this.controlBroadcast(projectId, campaignId, 'cancel', actorUserId), revertPending: false};
 
     const isRepair = campaign.status === CampaignStatus.CANCELLED;
 
@@ -1085,8 +1470,8 @@ export class CampaignService {
    */
   public static async completeCancelRevert(projectId: string, campaignId: string): Promise<CampaignStatus> {
     const campaign = await prisma.campaign.findUnique({
-      where: {id: campaignId},
-      select: {status: true},
+      where: {id: campaignId, projectId},
+      select: {status: true, accountBroadcastConfig: true},
     });
 
     if (!campaign) {
@@ -1094,8 +1479,8 @@ export class CampaignService {
       return CampaignStatus.CANCELLED;
     }
 
-    if (campaign.status !== CampaignStatus.CANCELLED) {
-      // Already promoted by an earlier attempt of this job, or moved on by hand.
+    if (campaign.status !== CampaignStatus.CANCELLED || campaign.accountBroadcastConfig) {
+      // Already promoted, or an opt-in cancellation that retains its history.
       return campaign.status;
     }
 
@@ -1206,9 +1591,11 @@ export class CampaignService {
     // campaign is in flight the progress lives in Redis. One GET, and only for a
     // campaign that is actually sending.
     const sentCount =
-      campaign.status === CampaignStatus.SENDING
-        ? campaign.sentCount + (await this.readSentProgress(campaignId))
-        : campaign.sentCount;
+      campaign.accountBroadcastConfig
+        ? await prisma.email.count({where: {projectId, campaignId, sentAt: {not: null}}})
+        : campaign.status === CampaignStatus.SENDING
+          ? campaign.sentCount + (await this.readSentProgress(campaignId))
+          : campaign.sentCount;
 
     return {
       totalRecipients,
@@ -1356,6 +1743,7 @@ export class CampaignService {
   }
 
   public static async sendTest(projectId: string, campaignId: string, testEmail: string): Promise<void> {
+    if ((await this.get(projectId, campaignId)).accountBroadcastConfig) throw new HttpException(409, 'ACCOUNT_BROADCAST_TEST_DISABLED');
     const campaign = await this.get(projectId, campaignId);
 
     // Validate that the test email belongs to a project member

@@ -30,6 +30,8 @@ model User {
   memberships      Membership[]
   mfaFactors       MfaFactor[]
   mfaRecoveryCodes MfaRecoveryCode[]
+  emailAccounts    EmailAccount[]
+  ownedContacts    Contact[]
 
   // Timestamps
   createdAt DateTime @default(now())
@@ -126,8 +128,10 @@ model Project {
   campaigns   Campaign[]
   emails      Email[]
   events      Event[]
-  domains     Domain[]
-  apiRequests ApiRequest[]
+  domains       Domain[]
+  emailAccounts EmailAccount[]
+  agents        Agent[]
+  apiRequests   ApiRequest[]
 
   idempotencyKeys IdempotencyKey[]
   throttleClaims  ThrottleClaim[]
@@ -163,6 +167,7 @@ model Domain {
   // Domain details
   domain   String
   verified Boolean @default(false)
+  accountSmtpPausedAt DateTime?
 
   // DKIM tokens for DNS verification
   dkimTokens Json? // Array of DKIM token strings
@@ -178,7 +183,105 @@ model Domain {
   @@unique([projectId, domain])
   @@index([projectId])
   @@index([projectId, verified])
+  emailAccounts EmailAccount[]
+
   @@map("domains")
+}
+
+model EmailAccount {
+  id String @id @default(uuid())
+  from String
+  fromName String?
+  replyTo String?
+  provider String @default("SMTP_IMAP")
+  dailyLimit Int?
+  status EmailAccountStatus @default(REQUIRES_SETUP)
+  statusReason String?
+  smtpConfig Json?
+  imapConfig Json?
+  smtpCredentialCiphertext String?
+  smtpCredentialKeyVersion String?
+  imapCredentialCiphertext String?
+  imapCredentialKeyVersion String?
+  smtpVerifiedAt DateTime?
+  smtpAuthorizedAt DateTime?
+  imapVerifiedAt DateTime?
+  inboundEnabled Boolean @default(true)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String
+  domain Domain @relation(fields: [domainId], references: [id], onDelete: Restrict)
+  domainId String
+  executions WorkflowExecution[]
+  emails Email[]
+  syncStates EmailAccountSyncState[]
+  receipts InboundMessageReceipt[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([projectId, from])
+  @@index([projectId, status])
+  @@index([userId, status])
+  @@index([domainId])
+  @@map("email_accounts")
+}
+
+model Agent {
+  id String @id @default(uuid())
+  name String
+  description String?
+  type AgentType @default(WEBHOOK)
+  url String
+  // Versioned Agent header ciphertext or a replacement-required marker; never a plaintext map.
+  headers Json?
+  timeoutSeconds Int @default(1800)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId String
+  workflowSteps WorkflowStep[]
+  emails Email[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([projectId])
+  @@map("agents")
+}
+
+model EmailAccountSyncState {
+  id String @id @default(uuid())
+  emailAccount EmailAccount @relation(fields: [emailAccountId], references: [id], onDelete: Cascade)
+  emailAccountId String
+  folder String @default("INBOX")
+  uidValidity String?
+  lastContiguousProcessedUid BigInt @default(0)
+  lastSuccessfulScanAt DateTime?
+  nextReconciliationAt DateTime?
+  leaseExpiresAt DateTime?
+  leaseGeneration Int @default(0)
+  status String @default("READY")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([emailAccountId, folder])
+  @@index([status, nextReconciliationAt])
+  @@map("email_account_sync_states")
+}
+
+model InboundMessageReceipt {
+  id String @id @default(uuid())
+  emailAccount EmailAccount @relation(fields: [emailAccountId], references: [id], onDelete: Cascade)
+  emailAccountId String
+  folder String
+  uidValidity String
+  uid BigInt
+  providerMessageId String?
+  status InboundReceiptStatus @default(DISCOVERED)
+  retryCount Int @default(0)
+  errorCategory String?
+  email Email? @relation(fields: [emailId], references: [id], onDelete: SetNull)
+  emailId String? @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([emailAccountId, folder, uidValidity, uid])
+  @@index([status, createdAt])
+  @@map("inbound_message_receipts")
 }
 
 // ============================================
@@ -207,6 +310,8 @@ model Contact {
   // Relations
   project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
   projectId String
+  user      User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userId    String?
 
   emails             Email[]
   workflowExecutions WorkflowExecution[]
@@ -220,6 +325,7 @@ model Contact {
 
   @@unique([projectId, email])
   @@index([projectId])
+  @@index([projectId, userId])
   @@index([projectId, subscribed])
   @@index([snoozedUntil]) // Drives the snooze sweep's "who is due?" query
   @@index([data(ops: JsonbOps)], type: Gin) // GIN index for fast JSON queries on Contact.data
@@ -372,6 +478,16 @@ model Campaign {
   segment   Segment? @relation(fields: [segmentId], references: [id])
   segmentId String? // For SEGMENT: reference to saved segment
 
+  // Opt-in broadcast orchestration; null configuration preserves the SES path.
+  accountBroadcastConfig Json?
+  accountBroadcastPausedAt DateTime?
+  accountBroadcastReason String?
+  accountBroadcastNextAt DateTime?
+  accountBroadcastCursor String?
+  accountBroadcastFanoutDone Boolean @default(false)
+  accountBroadcastSkipped Int @default(0)
+  generation CampaignGeneration?
+
   // Scheduling
   scheduledFor DateTime?
 
@@ -415,7 +531,34 @@ model Campaign {
   @@index([scheduledFor])
   @@index([segmentId])
   @@index([audienceCondition(ops: JsonbOps)], type: Gin) // GIN index for campaign audience condition queries
+  @@index([accountBroadcastNextAt])
   @@map("campaigns")
+}
+
+model CampaignGeneration {
+  campaignId String @id
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  agentId String
+  invocationKey String @unique
+  tokenHash String @unique
+  deadline DateTime
+  attempts Int @default(0)
+  outcome CampaignGenerationOutcome @default(PENDING)
+  reason String?
+  eventId String?
+  subject String?
+  body String? @db.Text
+  completedAt DateTime?
+
+  @@map("campaign_generations")
+}
+
+enum CampaignGenerationOutcome {
+  PENDING
+  GENERATED
+  FALLBACK
+  FAILED
+  CANCELLED
 }
 
 // ============================================
@@ -492,6 +635,8 @@ model WorkflowStep {
   // Execution tracking
   executions                WorkflowStepExecution[]
   currentWorkflowExecutions WorkflowExecution[] // Executions currently on this step
+  agent                     Agent? @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  agentId                   String?
 
   // Timestamps
   createdAt DateTime @default(now())
@@ -499,6 +644,7 @@ model WorkflowStep {
 
   @@index([workflowId])
   @@index([templateId])
+  @@index([agentId])
   @@map("workflow_steps")
 }
 
@@ -544,6 +690,11 @@ model WorkflowExecution {
 
   // Exit information
   exitReason String?
+  coldPausedAt DateTime?
+  coldNextActionAt DateTime?
+  coldDeferReason String?
+  // Preserve the fact of binding even if the nullable account FK is cleared.
+  coldSenderBound Boolean @default(false)
 
   // Context data (merged with contact.data when executing)
   context Json? // Additional variables for this execution
@@ -551,6 +702,8 @@ model WorkflowExecution {
   // Relations
   stepExecutions WorkflowStepExecution[]
   emails         Email[]
+  emailAccount   EmailAccount? @relation(fields: [emailAccountId], references: [id], onDelete: SetNull)
+  emailAccountId String?
 
   // Timestamps
   startedAt   DateTime  @default(now())
@@ -563,6 +716,8 @@ model WorkflowExecution {
   @@index([workflowId, status])
   @@index([contactId, status])
   @@index([status, currentStepId])
+  @@index([emailAccountId, status])
+  @@index([coldPausedAt, coldNextActionAt])
   @@map("workflow_executions")
 }
 
@@ -589,6 +744,21 @@ model WorkflowStepExecution {
 
   // Relations
   emails Email[] // Emails sent by this step execution
+  callbackTokenHash String? @unique
+  callbackExpiresAt DateTime?
+  callbackEventId String?
+  callbackTerminalAt DateTime?
+  callbackIdempotencyKey String?
+
+  // Durable Agent generation. The visit ID is the outbound invocation key.
+  agentDefinitionId String?
+  agentFallback Json?
+  agentInvocation Json?
+  agentTriggerAttempts Int @default(0)
+  agentNextAttemptAt DateTime?
+  agentTriggerAcceptedAt DateTime?
+  agentOutcome WorkflowAgentOutcome?
+  agentResult Json?
 
   // Timestamps
   startedAt   DateTime?
@@ -598,6 +768,7 @@ model WorkflowStepExecution {
   updatedAt DateTime @updatedAt
 
   @@index([executionId, status])
+  @@index([status, callbackExpiresAt])
   @@index([stepId])
   @@index([status, scheduledFor]) // For delay queue processor
   @@index([scheduledFor])
@@ -624,6 +795,22 @@ model Email {
   replyTo     String?
   headers     Json? // Custom email headers
   attachments Json? // Array of {filename: string, content: string (base64), contentType: string}
+  // Retains broadcast attribution if the live account relation is removed.
+  campaignSenderAccountId String?
+  emailAccount   EmailAccount? @relation(fields: [emailAccountId], references: [id], onDelete: SetNull)
+  emailAccountId String?
+  agent          Agent? @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  agentId        String?
+  rfcMessageId   String? @unique
+  providerQueueId String?
+  /// Durable routing intent survives deletion of the optional account relation.
+  requiresAccountSmtp Boolean @default(false)
+  /// A committed submission fence, not proof the provider accepted the message.
+  smtpSubmissionStartedAt DateTime?
+  smtpOutcome String?
+  smtpWindowClosesAt DateTime?
+  smtpAttemptCount Int @default(0)
+  inboundReceipt InboundMessageReceipt?
 
   // AWS SES Message ID (for tracking webhooks)
   messageId String? @unique
@@ -703,6 +890,8 @@ model Email {
   @@index([status])
   @@index([createdAt])
   @@index([projectId, sourceType, createdAt]) // For billing limit queries
+  @@index([emailAccountId, sentAt])
+  @@index([agentId])
   @@index([contactId, openedAt]) // For email activity segment queries
   @@index([contactId, clickedAt]) // For email activity segment queries
   @@index([contactId, bouncedAt]) // For email activity segment queries
@@ -864,6 +1053,30 @@ enum TemplateType {
   TRANSACTIONAL
   MARKETING
   HEADLESS
+  COLD
+}
+
+enum EmailAccountStatus {
+  REQUIRES_SETUP
+  VERIFYING
+  ACTIVE
+  PAUSED
+  AUTH_ERROR
+  CONNECTION_ERROR
+  ERROR
+}
+
+enum AgentType {
+  WEBHOOK
+  DIRECT
+}
+
+enum InboundReceiptStatus {
+  DISCOVERED
+  PROCESSING
+  PROCESSED
+  IGNORED
+  QUARANTINED
 }
 
 enum TrackingMode {
@@ -958,6 +1171,14 @@ model ApiRequest {
 // ============================================
 // ENUMS
 // ============================================
+
+enum WorkflowAgentOutcome {
+  GENERATED
+  FAILED
+  TIMED_OUT
+  TRIGGER_FAILED
+  CANCELLED
+}
 
 enum StepExecutionStatus {
   PENDING // Not yet started

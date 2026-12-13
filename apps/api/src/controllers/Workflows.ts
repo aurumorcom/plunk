@@ -7,6 +7,7 @@ import type {NextFunction, Request, Response} from 'express';
 import signale from 'signale';
 import {z} from 'zod';
 import {requireAuth, requireEmailVerified} from '../middleware/auth.js';
+import {ColdWorkflowService} from '../services/ColdWorkflowService.js';
 import {WorkflowService} from '../services/WorkflowService.js';
 import {CatchAsync} from '../utils/asyncHandler.js';
 import {parseListSort} from '../utils/listSort.js';
@@ -476,8 +477,32 @@ export class Workflows {
       return res.status(400).json({error: 'Workflow ID and Execution ID are required'});
     }
 
-    const execution = await WorkflowService.cancelExecution(auth.projectId!, workflowId, executionId);
+    const execution = await WorkflowService.cancelExecution(auth.projectId!, workflowId, executionId,
+      auth.type === 'jwt' ? auth.userId : null);
 
+    return res.status(200).json(execution);
+  }
+
+  @Post(':id/executions/:executionId/pause')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  public async pauseExecution(req: Request, res: Response, _next: NextFunction) {
+    return this.setColdExecutionPaused(req, res, true);
+  }
+
+  @Post(':id/executions/:executionId/resume')
+  @Middleware([requireAuth, requireEmailVerified])
+  @CatchAsync
+  public async resumeExecution(req: Request, res: Response, _next: NextFunction) {
+    return this.setColdExecutionPaused(req, res, false);
+  }
+
+  private async setColdExecutionPaused(req: Request, res: Response, paused: boolean) {
+    const auth = res.locals.auth;
+    const {id, executionId} = req.params;
+    if (!id || !executionId) return res.status(400).json({error: 'Workflow ID and Execution ID are required'});
+    const execution = await ColdWorkflowService.setPaused(auth.projectId!, id, executionId, paused,
+      auth.type === 'jwt' ? auth.userId : null);
     return res.status(200).json(execution);
   }
 

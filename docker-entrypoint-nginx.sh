@@ -16,9 +16,13 @@ fi
 
 # Run database migrations
 echo "🗄️  Running database migrations..."
-# Call Prisma binary directly for fastest startup (avoids Yarn workspace resolution and npx overhead)
+# Call Prisma binary directly for fastest startup
 # The Prisma client and schema are already available from the build
-if ! /app/node_modules/.bin/prisma migrate deploy --schema=/app/packages/db/prisma/schema.prisma; then
+PRISMA=/app/node_modules/.bin/prisma
+if [ -x /app/packages/db/node_modules/.bin/prisma ]; then
+  PRISMA=/app/packages/db/node_modules/.bin/prisma
+fi
+if ! "$PRISMA" migrate deploy --schema=/app/packages/db/prisma/schema.prisma; then
   echo ""
   echo "❌ ERROR: Database migration failed!"
   echo "   The container cannot start with failed migrations."

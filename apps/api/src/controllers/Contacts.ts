@@ -165,7 +165,7 @@ export class Contacts {
   @CatchAsync
   public async create(req: Request, res: Response, _next: NextFunction) {
     const auth = res.locals.auth;
-    const {email, data, subscribed} = req.body;
+    const {email, data, subscribed, user} = ContactSchemas.create.parse(req.body);
 
     if (!email) {
       return res.status(400).json({error: 'Email is required'});
@@ -175,7 +175,7 @@ export class Contacts {
     const existingContact = await ContactService.findByEmail(auth.projectId!, email);
     const isUpdate = !!existingContact;
 
-    const contact = await ContactService.upsert(auth.projectId!, email, data, subscribed);
+    const contact = await ContactService.upsert(auth.projectId!, email, data as Record<string, unknown> | undefined, subscribed, true, user);
 
     return res.status(isUpdate ? 200 : 201).json({
       ...contact,

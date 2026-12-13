@@ -32,11 +32,7 @@ export default defineConfig({
     // at the root because it is a global cap, not read from a project's own config.
     maxWorkers: 4,
 
-    // Two projects because the MCP server is the one workspace with no database.
-    // test/setup.ts hard-requires DATABASE_URL and connects to Postgres in a global
-    // beforeAll, so running the mcp tests under it fails before a single assertion
-    // runs, and the npm publish workflow has no Postgres service. Keeping mcp in its
-    // own project lets it be tested (and published) without the platform's services.
+    // The shared and MCP suites don't need the platform's database setup.
     projects: [
       {
         resolve: {alias},
@@ -71,8 +67,30 @@ export default defineConfig({
             'dist/**',
             '.next/**',
             '.turbo/**',
-            // Owned by the `mcp` project below.
             'apps/mcp/**',
+            'apps/api/src/services/__tests__/EmailAccountService.test.ts',
+            'apps/api/src/services/__tests__/AgentCallbackProof.test.ts',
+            'packages/shared/**',
+          ],
+        },
+      },
+      {
+        resolve: {alias},
+        test: {
+          name: 'shared',
+          environment: 'node',
+          clearMocks: true,
+          include: ['packages/shared/src/**/__tests__/**/*.{test,spec}.{ts,tsx}'],
+        },
+      },
+      {
+        resolve: {alias},
+        test: {
+          name: 'api-unit',
+          environment: 'node',
+          include: [
+            'apps/api/src/services/__tests__/EmailAccountService.test.ts',
+            'apps/api/src/services/__tests__/AgentCallbackProof.test.ts',
           ],
         },
       },

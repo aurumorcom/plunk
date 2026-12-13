@@ -10,11 +10,11 @@ Workflows are graph-based automations that move contacts through a sequence of s
 
 A workflow has a single **trigger** that decides how contacts enter:
 
-| Trigger type | When it fires                                                                                          |
-| ------------ | ------------------------------------------------------------------------------------------------------ |
+| Trigger type | When it fires                                                                                                                                                                   |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `EVENT`      | Any time a matching event is tracked on a contact (custom event via `/v1/track`, system events such as `email.received` or `contact.subscribed`, or segment entry/exit events). |
-| `MANUAL`     | Only when you explicitly start an execution via `POST /workflows/:id/executions`.                      |
-| `SCHEDULE`   | On a recurring schedule defined by `triggerConfig` (e.g. cron expression).                             |
+| `MANUAL`     | Only when you explicitly start an execution via `POST /workflows/:id/executions`.                                                                                               |
+| `SCHEDULE`   | On a recurring schedule defined by `triggerConfig` (e.g. cron expression).                                                                                                      |
 
 When you create a workflow via the API, the trigger defaults to `EVENT` with the event name you provide. To use `MANUAL` or `SCHEDULE`, change `triggerType` and `triggerConfig` with `PATCH /workflows/:id` after creation.
 
@@ -28,11 +28,11 @@ Workflows are created with `enabled: false`. **No executions start until you fli
 
 Each workflow decides who can enter it when its event fires. In the dashboard this is **Who can enter** in the workflow's settings; through the API it is `allowReentry` and `throttle`.
 
-| Rule                       | API                                   | A contact enters…                                                                     |
-| -------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------- |
-| Once per contact (default) | `allowReentry: false`                 | One time, ever. Use it for welcome and onboarding sequences.                          |
-| Every time the event fires | `allowReentry: true`                  | Again on each event, even while an earlier run is still waiting in a delay.           |
-| At most once per period    | `allowReentry: true`, `throttle: "24h"` | At most once per period, and never while an earlier run is still going.             |
+| Rule                       | API                                     | A contact enters…                                                           |
+| -------------------------- | --------------------------------------- | --------------------------------------------------------------------------- |
+| Once per contact (default) | `allowReentry: false`                   | One time, ever. Use it for welcome and onboarding sequences.                |
+| Every time the event fires | `allowReentry: true`                    | Again on each event, even while an earlier run is still waiting in a delay. |
+| At most once per period    | `allowReentry: true`, `throttle: "24h"` | At most once per period, and never while an earlier run is still going.     |
 
 ### Throttling entry
 
@@ -55,16 +55,16 @@ Starting a throttled workflow manually with `POST /workflows/:id/executions` ret
 
 A workflow always begins with a single auto-created `TRIGGER` step. You build the rest of the graph by adding steps and **transitions** (edges) between them.
 
-| Step type         | Purpose                                                                                                | Required config                                                  |
-| ----------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
-| `TRIGGER`         | Auto-created entry point. Holds the trigger configuration.                                             | `eventName` (for `EVENT` trigger)                                |
-| `SEND_EMAIL`      | Sends an email to the contact using a template. Template variables resolve from contact data + execution context. | `templateId`, optional `from` override                  |
-| `DELAY`           | Pauses the execution for a fixed duration before continuing.                                           | `amount`, `unit` (`minutes` / `hours` / `days`)                  |
-| `WAIT_FOR_EVENT`  | Pauses until a specified event is tracked on the contact, with a timeout fallback.                     | `eventName`, `timeout` (seconds; `0` or omitted waits with no limit) |
-| `CONDITION`       | Branches the execution based on contact data or event data. Each `CONDITION` step has two outgoing transitions tagged `yes` / `no`. | A filter expression (same shape as segment filters) |
-| `WEBHOOK`         | Calls an external HTTPS endpoint with contact + execution context as the JSON body. `url`, header values, and `body` support `{{variables}}`. | `url`, optional `method`, `headers`, `body`            |
-| `UPDATE_CONTACT`  | Patches contact data — useful for tagging contacts as they progress (`{ stage: "activated" }`).        | `data` object                                                    |
-| `EXIT`            | Terminates the execution. Optionally records an `exitReason` for analytics.                            | optional `reason`                                                |
+| Step type        | Purpose                                                                                                                                       | Required config                                                      |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `TRIGGER`        | Auto-created entry point. Holds the trigger configuration.                                                                                    | `eventName` (for `EVENT` trigger)                                    |
+| `SEND_EMAIL`     | Sends an email to the contact using a template. Template variables resolve from contact data + execution context.                             | `templateId`, optional `from` override                               |
+| `DELAY`          | Pauses the execution for a fixed duration before continuing.                                                                                  | `amount`, `unit` (`minutes` / `hours` / `days`)                      |
+| `WAIT_FOR_EVENT` | Pauses until a specified event is tracked on the contact, with a timeout fallback.                                                            | `eventName`, `timeout` (seconds; `0` or omitted waits with no limit) |
+| `CONDITION`      | Branches the execution based on contact data or event data. Each `CONDITION` step has two outgoing transitions tagged `yes` / `no`.           | A filter expression (same shape as segment filters)                  |
+| `WEBHOOK`        | Calls an external HTTPS endpoint with contact + execution context as the JSON body. `url`, header values, and `body` support `{{variables}}`. | `url`, optional `method`, `headers`, `body`                          |
+| `UPDATE_CONTACT` | Patches contact data — useful for tagging contacts as they progress (`{ stage: "activated" }`).                                               | `data` object                                                        |
+| `EXIT`           | Terminates the execution. Optionally records an `exitReason` for analytics.                                                                   | optional `reason`                                                    |
 
 ## Transitions
 
@@ -72,17 +72,23 @@ Transitions are the edges of the workflow graph. For most step types a transitio
 
 When deleting a step in the middle of a chain, pass `?splice=true` on `DELETE /workflows/:id/steps/:stepId` to automatically reconnect the surrounding transitions; otherwise the deletion leaves the graph disconnected.
 
+## Account-backed cold email
+
+A `SEND_EMAIL` step can be configured for account-backed cold outreach using a project EmailAccount, a validated template or Agent content source, and a contact-local sending schedule. Configuring the step does not enroll contacts or start a run: contacts enter through the workflow's configured event, schedule, or explicit manual enrollment. Existing readiness checks still apply at dispatch, including sender authorization, verified domain, account/project state, suppression, capacity and send window. Workflow sender affinity remains sticky to the execution, and a correlated human reply stops only that run.
+
+Use the existing workflow enrollment/trigger action to start eligible executions; scoped pause, resume and cancellation controls affect that run's unsent work. SMTP acceptance indicates provider acceptance, not delivery to the recipient. Account-backed messages do not fall back to SES; legacy workflows retain their existing behavior. See [Project email integrations](/api-reference/project-email-integrations) for configuration, controls and the project-route authentication contract.
+
 ## Executions
 
 Each contact entering the workflow creates a `WorkflowExecution`. Executions move through these states:
 
-| Status      | Meaning                                                                                       |
-| ----------- | --------------------------------------------------------------------------------------------- |
-| `RUNNING`   | Currently processing a step (or about to).                                                    |
-| `WAITING`   | Paused inside a `DELAY` or `WAIT_FOR_EVENT` step.                                             |
-| `COMPLETED` | Reached the end of the graph successfully.                                                    |
-| `EXITED`    | Hit an `EXIT` step. `exitReason` records why.                                                 |
-| `FAILED`    | An unrecoverable error occurred (e.g. webhook returned non-2xx after retries, template not found). |
+| Status      | Meaning                                                                                                                                                        |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RUNNING`   | Currently processing a step (or about to).                                                                                                                     |
+| `WAITING`   | Paused inside a `DELAY` or `WAIT_FOR_EVENT` step.                                                                                                              |
+| `COMPLETED` | Reached the end of the graph successfully.                                                                                                                     |
+| `EXITED`    | Hit an `EXIT` step. `exitReason` records why.                                                                                                                  |
+| `FAILED`    | An unrecoverable error occurred (e.g. webhook returned non-2xx after retries, template not found).                                                             |
 | `CANCELLED` | Cancelled manually via the API or dashboard. Pending delays and waits do not resume it; a step already running finishes, and an email it queued is still sent. |
 
 Each execution carries a `context` JSON object that's merged with the contact's `data` when rendering templates and evaluating conditions. When you start an execution manually with `POST /workflows/:id/executions`, you can pass an initial `context` — this is how you parameterise per-execution variables (a coupon code, a referrer name) without storing them on the contact.
@@ -105,7 +111,7 @@ Cosmetic changes (renaming, editing template content referenced by steps) don't 
 
 ## API reference
 
-Workflows are managed through the `/workflows` API. See the [API overview](/api-reference/endpoints#workflows) for the full route list — the API exposes endpoints for the workflow itself, its steps, its transitions, and its executions.
+Workflows are managed through the `/workflows` API. See the [API overview](/api-reference/endpoints#workflows) for the workflow, step, transition and execution routes. Account-backed cold-send configuration and scoped run controls are documented in [Project email integrations](/api-reference/project-email-integrations); these project routes are outside the public `/v1` OpenAPI contract.
 
 ## What's next
 

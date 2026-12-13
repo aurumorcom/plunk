@@ -1,5 +1,6 @@
-import {describe, it, expect, beforeEach} from 'vitest';
+import {describe, it, expect, beforeEach, vi} from 'vitest';
 import {ContactService} from '../../apps/api/src/services/ContactService';
+import {EventService} from '../../apps/api/src/services/EventService';
 import {SegmentService} from '../../apps/api/src/services/SegmentService';
 import {factories, getPrismaClient} from '../helpers';
 
@@ -110,7 +111,15 @@ describe('Performance: Cursor Pagination at Scale', () => {
 
       const initialMemory = process.memoryUsage().heapUsed;
 
-      const result = await SegmentService.computeMembership(projectId, segment.id);
+      // Isolate membership batching from EventService's per-contact side effects; event
+      // delivery and tracking behavior have dedicated tests and are not the subject here.
+      const trackEvent = vi.spyOn(EventService, 'trackEvent').mockResolvedValue({} as Awaited<ReturnType<typeof EventService.trackEvent>>);
+      let result: Awaited<ReturnType<typeof SegmentService.computeMembership>>;
+      try {
+        result = await SegmentService.computeMembership(projectId, segment.id);
+      } finally {
+        trackEvent.mockRestore();
+      }
 
       const finalMemory = process.memoryUsage().heapUsed;
       const memoryIncrease = (finalMemory - initialMemory) / 1024 / 1024; // MB

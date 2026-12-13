@@ -5,6 +5,17 @@ import type {FilterCondition} from '../segments/index.js';
 /** A campaign as the list endpoint returns it: with its segment, so the list can name the audience. */
 export type CampaignListItem = Campaign & {segment: Segment | null};
 
+/** PUT /campaigns/:id/account-broadcast uses null to remove the opt-in on a draft. */
+export interface CampaignAccountBroadcastConfig {
+  version: 1;
+  sender: {mode: 'FIXED'; emailAccountId: string} | {mode: 'ROTATE'; emailAccountIds: string[]};
+  content: {mode: 'STATIC'} | {mode: 'AGENT'; agentId: string; fallback: 'PAUSE' | 'STATIC'};
+}
+
+export interface ConfigureCampaignAccountBroadcastData {
+  config: CampaignAccountBroadcastConfig | null;
+}
+
 export interface CreateCampaignData {
   name: string;
   description?: string;
