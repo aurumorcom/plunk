@@ -27,6 +27,20 @@ Set your subdomains here. The application automatically derives all internal and
 | `WIKI_DOMAIN`      | Yes      | Subdomain for the documentation site.                                                                                | `docs.yourdomain.com` |
 | `USE_HTTPS`        | No       | Set to `true` when running behind a TLS-terminating reverse proxy. Used to construct URLs with the correct protocol. | `false` (default)     |
 
+## Account-backed email integrations
+
+These settings support project EmailAccounts and Agents. They do not enable or start workflow or campaign sends. SMTP/IMAP credentials and Agent settings remain separate from SES configuration. See [Project email integrations](/api-reference/project-email-integrations) for setup, route authorization and scoped readiness controls.
+
+| Variable | Required | Description | Default |
+|---|---|---|---|
+| `EMAIL_ACCOUNT_ENCRYPTION_KEY` | When using EmailAccounts | Persistent random 32-byte hexadecimal key used to encrypt account credentials. Keep stable across API instances. | — |
+| `EMAIL_ACCOUNT_ALLOWED_MAIL_HOSTS` | No | Exact comma-separated DNS host allowlist for account connection probes. Empty disables probes; restrict network egress independently. | — |
+| `AGENT_HEADER_ENCRYPTION_KEY` | When using Agent headers | Persistent random 32-byte hexadecimal key for encrypted Agent headers; keep stable across API instances. Rotation requires reconfiguring affected headers. | — |
+| `AGENTS_ENABLED` | No | Enables Agent invocations and callbacks. It does not enroll workflow contacts or start campaign sends. | `true` |
+| `EMAIL_ACCOUNT_IMAP_JOBS_ENABLED` | No | Enables API IMAP reconciliation and receipt jobs for inbound processing. Independent of outbound SMTP dispatch. | `false` |
+
+The former deployment-wide account SMTP, workflow and campaign dispatch variables are retired and ignored, regardless of their configured values. Do not use stale values as pause, authorization or rollback controls. For upgrades, review and contain staged work through the scoped procedure in [Email setup](/self-hosting/email-setup#upgrading-account-backed-email).
+
 ## AWS SES
 
 | Variable                            | Required | Description                                                                                                                                      | Example                                         |

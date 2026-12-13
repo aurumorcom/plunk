@@ -1,0 +1,93 @@
+---
+title: Project email integrations
+description: EmailAccount, Agent, workflow and account-broadcast routes outside the public OpenAPI contract
+---
+
+These project-scoped routes are used for account-backed SMTP, workflow and campaign integrations. They are not part of the `/v1` OpenAPI contract in [`openapi.json`](/openapi.json), which documents the public `/v1` API. Do not use an API key where a route requires a JWT administrator session, and do not treat signed Agent callbacks as project-authenticated routes.
+
+All routes below are relative to the API origin. Project scope comes from authentication; callers cannot choose a project with a request parameter.
+
+## Authentication
+
+- These routes use project authentication and require verified email. A project API credential or JWT session authenticates to the project; this is not the public `/v1` API-key contract. JWT mutations that change account or Agent configuration require a project administrator. Diagnostics, sender attestation, domain pause, and ambiguous-submission close require a JWT project administrator. Consult route notes below.
+- `POST /callbacks/agents` is deliberately not authenticated by project session or API key. It uses an execution-scoped bearer credential plus timestamp and signature proof, as described under [Agent callbacks](#agent-callbacks).
+
+## Configure EmailAccounts
+
+Set `EMAIL_ACCOUNT_ENCRYPTION_KEY` to a persistent random 32-byte hexadecimal key. Set `EMAIL_ACCOUNT_ALLOWED_MAIL_HOSTS` to an exact comma-separated DNS-name allowlist for connection probes; an empty value disables probes. Restrict API and connector egress to approved mail providers. Configuration/probe changes can invalidate probe and sender-authorization state. Passwords are write-only and never returned.
+
+| Method and route                                           | Purpose and authorization                                                                                                                                                                                                 |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /email-accounts`                                     | Create with `from`, `userId`, verified `domainId`, optional SMTP/IMAP configurations and separate write-only `smtpPassword` / `imapPassword`. JWT callers must be project admins; project credentials are project-scoped. |
+| `GET /email-accounts`, `GET /email-accounts/:id`           | List or fetch safe projections in the authenticated project.                                                                                                                                                              |
+| `PATCH /email-accounts/:id`                                | Update configuration, limits or status; replace a password with a string or revoke it with `null`. JWT callers must be project admins. Endpoint or credential changes invalidate relevant probes/attestation.             |
+| `POST /email-accounts/:id/probe`                           | Body `{"protocol":"smtp"}` or `{"protocol":"imap"}`. JWT callers must be project admins. SMTP checks authentication, not permission to send as the configured From address; IMAP opens configured folders read-only.      |
+| `GET /email-accounts/:id/diagnostics`                      | JWT project-admin only. Bounded, no-store operational snapshot.                                                                                                                                                           |
+| `POST /email-accounts/:id/authorize-smtp-sender`           | JWT project-admin attestation that the SMTP identity may send from the configured From address. A successful login probe is not evidence of this permission.                                                              |
+| `POST /email-accounts/domains/:domainId/smtp-pause`        | JWT project-admin only; body `{"paused":true}` or `{"paused":false}`. Audited project-domain SMTP control.                                                                                                                |
+| `POST /email-accounts/:id/receipts/:receiptId/replay`      | Request replay of an eligible quarantined inbound receipt; returns `202`. JWT callers must be project admins.                                                                                                             |
+| `POST /email-accounts/:id/smtp-submissions/:emailId/close` | JWT project-admin only. Closes an ambiguous submission as unknown; does not assert delivery or retry it.                                                                                                                  |
+| `DELETE /email-accounts/:id`                               | Disable the account and revoke credentials while retaining historical email attribution. JWT callers must be project admins.                                                                                              |
+
+EmailAccount create/update payloads are validated by the deployed shared schemas. SMTP requires implicit TLS on port `465` or required STARTTLS on `587`; IMAP requires implicit TLS on `993` or required STARTTLS on `143`. Certificate and hostname validation are mandatory, with no downgrade. The From domain must be verified in the same project. SMTP and IMAP credentials are independent.
+
+## Agents
+
+Set `AGENT_HEADER_ENCRYPTION_KEY` to a persistent random 32-byte hexadecimal key before configuring custom headers. Keep it consistent across API instances. Rotating it requires reconfiguring encrypted Agent headers; legacy plaintext headers fail closed. Agent endpoints must use HTTPS and pass private-address and redirect checks. Header values are never returned.
+
+| Method and route                 | Purpose                                                                                                                                                           |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /agents`                   | Create a project Agent with `name`, HTTPS `url`, optional `headers`, and `timeoutSeconds` (60–7200; default 1800). JWT mutations require a project administrator. |
+| `GET /agents`, `GET /agents/:id` | Read safe project-scoped Agent projections; no headers are returned.                                                                                              |
+| `PATCH /agents/:id`              | Update Agent configuration. Supply replacement headers when changing an endpoint that uses credentials. JWT mutations require a project administrator.            |
+| `DELETE /agents/:id`             | Remove the Agent configuration. Existing execution snapshots follow their own lifecycle. JWT mutations require a project administrator.                           |
+
+## Agent callbacks
+
+`POST /callbacks/agents` authenticates with the execution-scoped `Authorization: Bearer <token>`, `X-Plunk-Timestamp`, and `X-Plunk-Signature`—not a project API key or JWT. Send `Content-Type: application/json`. The signature covers the timestamp, a literal dot, and the exact raw UTF-8 request bytes using the execution proof contract. The verifier enforces a replay window; the raw body limit is 256 KiB. Never put credentials in URLs or logs.
+
+The Agent trigger should acknowledge promptly with HTTP `200` or `202` and deduplicate retries with the stable invocation idempotency key, then post the terminal callback. Version 1 payloads contain `success`, `type` (`completed`, `failed`, `cancelled`), `eventId`, `idempotencyKey`, and optional `data`/`error`. Completed results require non-empty `data.subject` and `data.body`; successful HTML is sanitized. Exact terminal replays are idempotently acknowledged; conflicting or late events are rejected. HTTP `200` confirms durable callback handling only—not workflow continuation, SMTP acceptance, or recipient delivery.
+
+## Account-backed workflow sends
+
+A cold `SEND_EMAIL` step uses version 1 configuration with exactly one content source (`TEMPLATE` or `AGENT`), a fixed sender or eligible project-account rotation, and contact-local schedule settings (timezone source/fallback, weekdays, local window and spacing). Validation runs both when saved and at execution. CRM ownership is `Contact.user`; sender affinity is sticky to the workflow execution. A correlated human reply stops only that run. Unsubscribe, permanent bounce, complaint and applicable manual suppression block eligible future sends. Legacy steps without cold configuration keep their existing behavior.
+
+Configuring a cold step does not enroll contacts or start an execution. Use the workflow's existing trigger/enrollment path explicitly. Run controls:
+
+| Method and route                                     | Effect                                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `POST /workflows/:id/executions/:executionId/pause`  | Pause the scoped run; queued cold touches must not submit.                                  |
+| `POST /workflows/:id/executions/:executionId/resume` | Resume the same run and sticky sender, subject to current eligibility, window and capacity. |
+| `DELETE /workflows/:id/executions/:executionId`      | Cancel unsent work; an SMTP submission already in flight cannot be recalled.                |
+
+## Account-backed campaign broadcasts
+
+Campaigns remain one-time broadcasts. Opt-in requires configuring the account-broadcast policy on a marketing campaign; it does not send or schedule the campaign. Use the existing `POST /campaigns/:id/send` action to send or schedule after reviewing preflight. Sender identity is recorded on each existing recipient `Email`; there is no campaign-recipient ledger. Campaign replies add activity and do not stop workflow executions.
+
+| Method and route                                         | Effect                                                                                                                                                                                                                                                         |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PUT /campaigns/:id/account-broadcast`                   | Configure the draft with `{"config": <version-1 CampaignAccountBroadcastSchema>}`. Sender is `FIXED` with `emailAccountId` or `ROTATE` with 2–50 unique `emailAccountIds`; content is `STATIC` or `AGENT` with `agentId` and `fallback` (`PAUSE` or `STATIC`). |
+| `GET /campaigns/:id/account-broadcast/preflight`         | Check project resources, recipients, sender readiness/capacity, generation and `ready` status. This reports readiness; it does not override it.                                                                                                                |
+| `GET /campaigns/:id/account-broadcast`                   | Read configuration, pause/generation/fan-out state and bounded outcomes.                                                                                                                                                                                       |
+| `POST /campaigns/:id/account-broadcast/pause` / `resume` | Pause or resume scoped work; resume remains subject to preflight and final dispatch checks.                                                                                                                                                                    |
+| `POST /campaigns/:id/send`                               | Existing explicit send/schedule action. For opted-in broadcasts, validated one-time Agent generation must finish before recipient fan-out.                                                                                                                     |
+| `POST /campaigns/:id/cancel`                             | Cancel unsent work; provider-accepted messages cannot be recalled.                                                                                                                                                                                             |
+
+Agent generation commits one validated subject/body before fan-out. `PAUSE` fallback keeps fan-out paused after generation failure; `STATIC` validates and uses the campaign's configured copy. Non-opt-in campaigns retain SES behavior.
+
+## Dispatch, acceptance and delivery
+
+Immediately before submission, Plunk rechecks project/source state, explicit sender attestation and probe readiness, verified and unpaused domain, current Membership, suppression, sticky workflow sender, send window, immutable message snapshot and account capacity. Temporary definite SMTP rejection follows a bounded retry policy. Ambiguous acceptance is held for operator review and is never blindly resent. SMTP acceptance/provider queue ID means the provider accepted the submission; it is not proof of downstream delivery. SMTP/IMAP accounts do not receive SES feedback events unless a provider-specific feedback source is configured. Account-backed sends never fall back to SES; legacy paths remain on SES.
+
+## Self-hosted upgrade and staged work
+
+The former deployment-wide account SMTP, workflow and campaign dispatch flag values are ignored, including `false`. They are not authorization, pause, rollback or containment controls. Before upgrading an installation that used them, follow the [account-backed email cutover runbook](/self-hosting/email-setup#upgrading-account-backed-email) and its read-only inventory procedure. Inventory and durably pause or cancel staged runs, broadcasts, queued work and uncertain submissions before starting the new version. Do not assume upgrade protection automatically holds this work; do not reset submission markers, replay ambiguous work or bulk re-enqueue. Resume only individually reviewed and approved scopes after held-work verification.
+
+## Related references
+
+- [Self-hosted email and SMTP/IMAP setup](/self-hosting/email-setup)
+- [Environment variables](/self-hosting/environment-variables)
+- [Workflow guide](/workflows)
+- [Campaign guide](/campaigns)
+- [Receiving emails](/receiving-emails)
+- [Public `/v1` API reference](/api-reference)

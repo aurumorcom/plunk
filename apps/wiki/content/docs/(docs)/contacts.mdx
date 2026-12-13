@@ -25,11 +25,11 @@ You can associate custom data with each contact using key-value pairs. This data
 
 Contact data types are inferred from the **first non-null value** Plunk sees for a given key in your project:
 
-| Type    | Description                                                                                                  |
-| ------- | ------------------------------------------------------------------------------------------------------------ |
-| String  | Any text value that doesn't look like a date.                                                                |
-| Number  | Numeric values, including integers and floats.                                                               |
-| Boolean | `true` or `false`.                                                                                           |
+| Type    | Description                                                                                                                              |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| String  | Any text value that doesn't look like a date.                                                                                            |
+| Number  | Numeric values, including integers and floats.                                                                                           |
+| Boolean | `true` or `false`.                                                                                                                       |
 | Date    | A string matching `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS[.sss]Z`. The full ISO 8601 form is required for date-aware operators in segments. |
 
 The type is sampled per-project on first write — once a key is typed as `number`, subsequent string values for that key are still stored, but the **inferred type** stays `number` for the segment filter UI. If you accidentally mix types, the safest reset is to delete the field via `DELETE /contacts/fields/:field` and re-import with the type you want.
@@ -47,7 +47,7 @@ Send a value as `{ value, persistent: false }` to use it once for template rende
   "email": "user@example.com",
   "data": {
     "firstName": "Ada",
-    "resetCode": { "value": "ABC123", "persistent": false }
+    "resetCode": {"value": "ABC123", "persistent": false}
   }
 }
 ```
@@ -73,13 +73,13 @@ When creating or updating contacts, certain values are handled specially:
 
 Some keys are reserved by Plunk and managed at the contact level (not inside `data`). You can read them but you can't set them through `data`:
 
-| Key          | Description                                                              |
-| ------------ | ------------------------------------------------------------------------ |
-| `email`      | The contact's email address                                              |
-| `createdAt`  | Timestamp of when the contact was created                                |
-| `updatedAt`  | Timestamp of the last update                                             |
-| `subscribed` | Boolean indicating whether the contact is subscribed to marketing emails |
-| `snoozedUntil` | Timestamp when a snooze ends, or `null`. See [Snoozing](#snoozing) |
+| Key            | Description                                                              |
+| -------------- | ------------------------------------------------------------------------ |
+| `email`        | The contact's email address                                              |
+| `createdAt`    | Timestamp of when the contact was created                                |
+| `updatedAt`    | Timestamp of the last update                                             |
+| `subscribed`   | Boolean indicating whether the contact is subscribed to marketing emails |
+| `snoozedUntil` | Timestamp when a snooze ends, or `null`. See [Snoozing](#snoozing)       |
 
 The following keys are also **silently filtered out** of any `data` payload — sending them through `/v1/track`, `POST /contacts`, or `PATCH /contacts/:id` will not store them and will not return an error:
 
@@ -130,15 +130,15 @@ See [Unsubscribe & preferences pages](/unsubscribe-pages#snoozing) for the full 
 
 The subscription state controls whether a contact receives marketing emails. Transactional emails are always delivered regardless of subscription state.
 
-| Email type                                                                           | Subscribed | Unsubscribed  |
-| ------------------------------------------------------------------------------------ | ---------- | ------------- |
-| **Transactional** (via [/v1/send](/api-reference/public-api/sendTransactionalEmail)) | Delivered  | Delivered     |
-| **Campaigns** (marketing)                                                            | Delivered  | Not delivered |
-| **Campaigns** (headless)                                                             | Delivered  | Not delivered |
-| **Campaigns** (transactional)                                                        | Delivered  | Delivered     |
-| **Automations** (marketing template)                                                 | Delivered  | Not delivered |
-| **Automations** (headless template)                                                  | Delivered  | Not delivered |
-| **Automations** (transactional template)                                             | Delivered  | Delivered     |
+| Email type                                                              | Subscribed | Unsubscribed  |
+| ----------------------------------------------------------------------- | ---------- | ------------- |
+| **Transactional** (via [/v1/send](/api-reference/public-api/sendEmail)) | Delivered  | Delivered     |
+| **Campaigns** (marketing)                                               | Delivered  | Not delivered |
+| **Campaigns** (headless)                                                | Delivered  | Not delivered |
+| **Campaigns** (transactional)                                           | Delivered  | Delivered     |
+| **Automations** (marketing template)                                    | Delivered  | Not delivered |
+| **Automations** (headless template)                                     | Delivered  | Not delivered |
+| **Automations** (transactional template)                                | Delivered  | Delivered     |
 
 <Callout title="Transactional emails and marketing templates" type="warn">
   Even when using the transactional API endpoint (`/v1/send`), you cannot send a marketing template to an unsubscribed

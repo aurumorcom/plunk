@@ -121,3 +121,14 @@ After approval, your sending quota will reflect a much higher daily and per-seco
 
 For better DMARC alignment, you can configure a custom MAIL FROM subdomain (e.g. `mail.yourdomain.com`). In the SES console under **Verified identities** → your domain → **MAIL FROM domain**, set a subdomain and add the additional MX and TXT records SES displays. Plunk's IAM policy already includes `ses:SetIdentityMailFromDomain` to support this.
 
+## Account-backed SMTP and integrations
+
+AWS SES remains the transport for existing SES-backed transactional and campaign paths. Project EmailAccounts provide a separate, explicitly configured SMTP path for cold workflow sends and opted-in marketing campaign broadcasts; account-backed messages never fall back to SES. SMTP acceptance is not proof of recipient delivery, and SMTP/IMAP accounts do not automatically receive SES bounce or complaint feedback.
+
+Configure the account encryption and host-allowlist settings only when using EmailAccounts. SMTP and IMAP settings and credentials are independent. The dedicated IMAP connector and inbound job settings are for receiving mail and are not changed by outbound account-backed sending.
+
+For project-scoped account, Agent, callback, workflow and campaign routes—including their exact authentication requirements and request contracts—see [Project email integrations](/api-reference/project-email-integrations). These routes are outside the public `/v1` OpenAPI contract; do not treat them as API-key public endpoints. Configuration alone does not enroll workflow contacts or start a run. Campaign account-broadcast opt-in alone does not send or schedule a campaign; use the existing send or schedule action after checking readiness.
+
+### Upgrading account-backed email
+
+The former deployment-wide account SMTP, workflow and campaign dispatch flags are ignored, including values set to `false`. They are not pause or rollback controls. For installations that used them, inventory staged runs, broadcasts, queued handoffs and uncertain submissions before starting the new version. Pause or cancel work through durable scoped controls, verify held work remains blocked through recovery and restart, then resume only individually reviewed and approved scopes. There is no automatic upgrade protection. Follow the [operations runbook](../../../docs/operations/cold-email-p0.md) and its [read-only inventory query](../../../docs/operations/account-dispatch-cutover.sql).
