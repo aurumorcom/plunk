@@ -123,6 +123,10 @@ export const SMTP_PORT_SUBMISSION = Number(validateEnv('PORT_SUBMISSION', '587')
 export const SMTP_ENABLED =
   process.env.SMTP_ENABLED === 'true' || (SMTP_DOMAIN !== 'localhost' && NODE_ENV !== 'development');
 
+export const AGENTS_ENABLED = validateEnv('AGENTS_ENABLED', 'true') === 'true';
+export const DEFAULT_AGENT_TIMEOUT_SECONDS = Number(validateEnv('DEFAULT_AGENT_TIMEOUT_SECONDS', '1800'));
+export const EMAIL_ACCOUNT_ENCRYPTION_KEY = validateEnv('EMAIL_ACCOUNT_ENCRYPTION_KEY', '');
+
 export const PLUNK_API_KEY = validateEnv('PLUNK_API_KEY', '');
 export const PLUNK_FROM_ADDRESS = validateEnv('PLUNK_FROM_ADDRESS', '');
 export const PLUNK_ENABLED = PLUNK_API_KEY !== '' && PLUNK_FROM_ADDRESS !== '';

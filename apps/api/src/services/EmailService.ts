@@ -1,14 +1,18 @@
 import type {Contact, Email, Project} from '@plunk/db';
-import {EmailSourceType, EmailStatus, TrackingMode} from '@plunk/db';
+import {EmailSourceType, EmailStatus, Prisma, TrackingMode} from '@plunk/db';
 import {toPrismaJson} from '@plunk/types';
+import {simpleParser} from 'mailparser';
+import sanitizeHtml from 'sanitize-html';
 import signale from 'signale';
 
 import {DASHBOARD_URI, LANDING_URI, STRIPE_ENABLED} from '../app/constants.js';
 import {prisma} from '../database/prisma.js';
-import {ConflictError, ErrorCode, HttpException, NotFound} from '../exceptions/index.js';
+import {ConflictError, ErrorCode, HttpException, NotAllowed, NotFound} from '../exceptions/index.js';
 import {createTranslatorSync, detectCustomHtmlPatterns, renderTemplate} from '@plunk/shared';
 
 import {BillingLimitService} from './BillingLimitService.js';
+import {EmailAccountService} from './EmailAccountService.js';
+import {WorkflowExecutionService} from './WorkflowExecutionService.js';
 import {withSourceEmail} from './EmailHeaderService.js';
 import {QueueService} from './QueueService.js';
 import {ThrottleService} from './ThrottleService.js';
@@ -47,6 +51,346 @@ interface SendEmailParams {
  * events that follow it are handled by controllers/Webhooks.ts.
  */
 export class EmailService {
+  /** Process one durable UID receipt; mail bytes never enter the queue or database. */
+  public static async processImapReceipt(receiptId: string) {
+    const receipt = await prisma.inboundMessageReceipt.findFirst({
+      where: {id: receiptId, status: 'DISCOVERED'},
+      select: {emailAccountId: true, folder: true, uidValidity: true, uid: true,
+        emailAccount: {select: {projectId: true}}},
+    });
+    if (!receipt) return {state: 'ALREADY_HANDLED' as const};
+    const {emailAccountId: accountId, folder, uidValidity, uid, emailAccount: {projectId}} = receipt;
+    const lease = await EmailAccountService.acquireImapLease(projectId, accountId, folder);
+    if (!lease) return {state: 'DEFERRED' as const};
+    try {
+      const fetched = await EmailAccountService.fetchImapReceipt({projectId, accountId, folder, uidValidity, uid, generation: lease.generation});
+      if (fetched.state === 'DEFERRED') return fetched;
+      let message: Awaited<ReturnType<typeof this.parseAccountInbound>> = null;
+      let quarantine = fetched.state === 'QUARANTINED' ? fetched.reason as string : null;
+      if (fetched.state === 'FETCHED') {
+        message = await this.parseAccountInbound(fetched.source);
+        if (!message) quarantine = 'INVALID_OR_UNSUPPORTED_MIME';
+      }
+      return await prisma.$transaction(async tx => {
+        // Follow the discovery lock order and use the DB clock. A credential change,
+        // pause, or UID epoch change invalidates a fetch before it can affect a run.
+        const [locked] = await tx.$queryRaw<{id: string; from: string; replyTo: string | null}[]>`
+          SELECT r.id, a."from", a."replyTo" FROM email_account_sync_states s
+          JOIN email_accounts a ON a.id = s."emailAccountId"
+          JOIN projects p ON p.id = a."projectId"
+          JOIN inbound_message_receipts r ON r."emailAccountId" = a.id AND r.folder = s.folder AND r."uidValidity" = s."uidValidity"
+          WHERE r.id = ${receiptId} AND r.status = 'DISCOVERED' AND a.id = ${accountId} AND a."projectId" = ${projectId}
+            AND NOT p.disabled AND a.status = 'ACTIVE' AND a."inboundEnabled" AND a."imapVerifiedAt" IS NOT NULL
+            AND s.folder = ${folder} AND s."uidValidity" = ${uidValidity} AND s."leaseGeneration" = ${lease.generation}
+            AND s."leaseExpiresAt" > clock_timestamp()
+          FOR SHARE OF a, p FOR UPDATE OF s, r
+        `;
+        if (!locked) return {state: 'DEFERRED' as const};
+        if (quarantine || !message) {
+          await tx.inboundMessageReceipt.update({where: {id: receiptId}, data: {status: 'QUARANTINED', errorCategory: quarantine}});
+          return {state: 'QUARANTINED' as const};
+        }
+        const {sender, recipients, subject, body, messageId, inReplyTo, references, automated} = message;
+        const inbox = (locked.replyTo ?? locked.from).toLowerCase();
+        if (!recipients.includes(inbox)) {
+          await tx.inboundMessageReceipt.update({where: {id: receiptId}, data: {status: 'IGNORED', errorCategory: 'INBOUND_RECIPIENT_MISMATCH'}});
+          return {state: 'IGNORED' as const};
+        }
+        if (messageId) {
+          // UID rollover can expose retained mail again. Message-ID alone is
+          // sender-controlled; only suppress a matching prior parsed message.
+          const retained = await tx.inboundMessageReceipt.findFirst({
+            where: {emailAccountId: accountId, folder, uidValidity: {not: uidValidity}, status: 'PROCESSED',
+              providerMessageId: messageId, email: {projectId, from: sender, subject, body,
+                headers: {equals: {messageId, inReplyTo, references, recipient: inbox, automated}}}},
+            select: {id: true},
+          });
+          if (retained) {
+            await tx.inboundMessageReceipt.update({where: {id: receiptId}, data: {
+              status: 'IGNORED', providerMessageId: messageId, errorCategory: 'DUPLICATE_PRIOR_UID_EPOCH',
+            }});
+            return {state: 'IGNORED' as const};
+          }
+        }
+        const threadIds = [...new Set([...inReplyTo, ...references])];
+        const related = threadIds.length ? await tx.email.findMany({
+          where: {projectId, emailAccountId: accountId, contact: {projectId, email: sender},
+            sourceType: {in: ['WORKFLOW', 'CAMPAIGN']}, rfcMessageId: {in: threadIds},
+            OR: [{sentAt: {not: null}}, {requiresAccountSmtp: true, smtpSubmissionStartedAt: {not: null},
+              smtpOutcome: {in: ['SUBMISSION_STARTED', 'AMBIGUOUS']}}]},
+          select: {id: true, contactId: true, workflowExecutionId: true, rfcMessageId: true, sourceType: true, sentAt: true},
+        }) : [];
+        const direct = related.filter(row => inReplyTo.includes(row.rfcMessageId!));
+        const candidates = direct.length ? direct : related;
+        const scopes = new Set(candidates.map(row => row.workflowExecutionId ?? row.id));
+        const original = scopes.size === 1 ? [...threadIds].reverse().map(id => candidates.find(row => row.rfcMessageId === id)).find(Boolean) : undefined;
+        const contact = await tx.contact.upsert({where: {projectId_email: {projectId, email: sender}},
+          update: {}, create: {projectId, email: sender, subscribed: false}, select: {id: true}});
+        const inbound = await tx.email.create({data: {projectId, emailAccountId: accountId, contactId: contact.id,
+          from: sender, sourceType: 'INBOUND', status: 'RECEIVED', subject, body,
+          headers: {messageId, inReplyTo, references, recipient: inbox, automated}}, select: {id: true}});
+        const stopped = !automated && original?.sourceType === 'WORKFLOW' && original.workflowExecutionId
+          ? await WorkflowExecutionService.stopOnAccountReply(tx, {projectId, accountId, contactId: original.contactId,
+            executionId: original.workflowExecutionId}) : false;
+        await tx.event.create({data: {projectId, contactId: contact.id, emailId: inbound.id, name: 'email.received',
+          data: {receiptId, originalEmailId: original?.id ?? null, automated, stopped,
+            replyBeforeAcceptanceRecorded: Boolean(original && !original.sentAt)}}});
+        await tx.inboundMessageReceipt.update({where: {id: receiptId}, data: {
+          status: 'PROCESSED', emailId: inbound.id, providerMessageId: messageId, errorCategory: null,
+        }});
+        return {state: 'PROCESSED' as const, stopped};
+      });
+    } finally {
+      await EmailAccountService.releaseImapLease(projectId, accountId, folder, lease.generation);
+    }
+  }
+
+  private static async parseAccountInbound(source: Buffer) {
+    if (!source.length || source.length > 512 * 1024) return null;
+    try {
+      const parsed = await simpleParser(source, {skipHtmlToText: true, skipImageLinks: true});
+      const from = parsed.from?.value ?? [];
+      const sender = from.length === 1 ? from[0]?.address?.trim().toLowerCase() : undefined;
+      if (!sender || sender.length > 254 || !/^[^\s@<>]+@[^\s@<>]+$/.test(sender) || parsed.attachments.length) return null;
+      const addresses = [parsed.to, parsed.cc].flatMap(value => value ?? []);
+      const recipients = addresses.flatMap(value => value.value.flatMap(address => address.address?.toLowerCase() ?? []));
+      const subject = (parsed.subject ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 998);
+      const text = parsed.text ?? '';
+      const html = parsed.html || '';
+      if (Buffer.byteLength(html) > 256 * 1024 || Buffer.byteLength(text) > 256 * 1024) return null;
+      // No remote images, styles, or attachments are retained in inbound copy.
+      const body = html ? sanitizeHtml(html) : `<pre>${text.replaceAll('&', '&').replaceAll('<', '<').replaceAll('>', '>')}</pre>`;
+      const ids = (value: string | string[] | undefined) => (Array.isArray(value) ? value.join(' ') : value ?? '')
+        .match(/<[^<>\s@]+@[^<>\s@]+>/g)?.filter(id => id.length <= 254).slice(-32) ?? [];
+      const automated = (parsed.headers.has('auto-submitted') && String(parsed.headers.get('auto-submitted')).trim().toLowerCase() !== 'no') ||
+        parsed.headers.has('list-id') || parsed.headers.has('x-autoreply') || parsed.headers.has('x-autorespond') ||
+        /^(bulk|list|junk|auto_reply)$/i.test(String(parsed.headers.get('precedence') ?? '').trim()) ||
+        parsed.headers.has('content-type') && /multipart\/report/i.test(parsed.headerLines.find(header => header.key === 'content-type')?.line ?? '');
+      return {sender, recipients, subject, body, messageId: ids(parsed.messageId)[0] ?? null,
+        inReplyTo: ids(parsed.inReplyTo), references: ids(parsed.references), automated};
+    } catch {
+      return null;
+    }
+  }
+  private static async submissionHealth(tx: Prisma.TransactionClient, projectId: string, now: Date, scope: Prisma.EmailWhereInput) {
+    const groups = await tx.email.groupBy({by: ['smtpOutcome'], where: {projectId, requiresAccountSmtp: true,
+      smtpSubmissionStartedAt: {gte: new Date(+now - 86400000)},
+      smtpOutcome: {in: ['ACCEPTED_BY_SMTP', 'PERMANENT_REJECTION', 'AMBIGUOUS', 'CLOSED_UNKNOWN']}, ...scope}, _count: {_all: true}});
+    const total = groups.reduce((sum, entry) => sum + entry._count._all, 0);
+    const rejected = groups.reduce((sum, entry) => sum + (entry.smtpOutcome === 'ACCEPTED_BY_SMTP' ? 0 : entry._count._all), 0);
+    return {total, rejected, unhealthy: total >= 20 && rejected / total >= 0.2};
+  }
+
+  public static async accountSubmissionHealth(tx: Prisma.TransactionClient, projectId: string, accounts: {id: string; domainId: string}[], now: Date) {
+    const domains = new Map<string, boolean>();
+    for (const domainId of new Set(accounts.map(account => account.domainId))) {
+      domains.set(domainId, (await this.submissionHealth(tx, projectId, now, {emailAccount: {projectId, domainId}})).unhealthy);
+    }
+    const unhealthy = new Set<string>();
+    for (const {id, domainId} of accounts) {
+      if (domains.get(domainId) || (await this.submissionHealth(tx, projectId, now, {emailAccountId: id})).unhealthy) unhealthy.add(id);
+    }
+    return unhealthy;
+  }
+
+  /** Claim and reserve capacity together; never perform SMTP I/O inside this transaction. */
+  public static async claimAccountDispatch(projectId: string, emailId: string) {
+    return prisma.$transaction(async tx => {
+      const email = await tx.email.findFirst({
+        where: {id: emailId, projectId},
+        include: {
+          project: {select: {disabled: true}},
+          contact: {select: {projectId: true, subscribed: true, userId: true}},
+          emailAccount: {include: {domain: true}},
+          campaign: {select: {status: true, projectId: true, accountBroadcastPausedAt: true}},
+          workflowExecution: {include: {workflow: {select: {projectId: true, enabled: true}}}},
+          workflowStepExecution: {select: {executionId: true, callbackTerminalAt: true, callbackEventId: true, status: true}},
+        },
+      });
+      if (!email || ![EmailStatus.PENDING, EmailStatus.SCHEDULED].some(status => status === email.status)) {
+        return {claimed: false as const, reason: 'DISPATCH_ALREADY_HANDLED'};
+      }
+      if (email.scheduledFor && email.scheduledFor > new Date()) return {claimed: false as const, reason: 'DISPATCH_NOT_DUE'};
+      const account = email.emailAccount;
+      if (email.project.disabled) return {claimed: false as const, reason: 'PROJECT_DISABLED'};
+      if (email.contact.projectId !== projectId || !email.contact.subscribed || await tx.email.findFirst({
+        where: {projectId, contactId: email.contactId, OR: [{bouncedAt: {not: null}}, {complainedAt: {not: null}}]},
+        select: {id: true},
+      })) {
+        return {claimed: false as const, reason: 'RECIPIENT_INELIGIBLE'};
+      }
+      if (email.sourceType === EmailSourceType.CAMPAIGN && !account) return {claimed: false as const, reason: 'CAMPAIGN_SENDER_REMOVED'};
+      if (!account || account.projectId !== projectId || account.domain.projectId !== projectId || !account.domain.verified || account.domain.accountSmtpPausedAt ||
+        account.status !== 'ACTIVE' || !account.smtpVerifiedAt || !account.smtpAuthorizedAt || !account.smtpCredentialCiphertext ||
+        (account.inboundEnabled && !account.imapVerifiedAt) || email.from !== account.from || email.replyTo !== account.replyTo ||
+        email.from.split('@').pop() !== account.domain.domain.toLowerCase()) {
+        return {claimed: false as const, reason: 'EMAIL_ACCOUNT_INELIGIBLE'};
+      }
+      if (email.contact.userId && email.contact.userId !== account.userId && await tx.membership.findUnique({
+        where: {userId_projectId: {userId: email.contact.userId, projectId}}, select: {userId: true},
+      })) return {claimed: false as const, reason: email.sourceType === EmailSourceType.CAMPAIGN
+        ? 'CAMPAIGN_CONTACT_OWNER_CHANGED' : 'EMAIL_ACCOUNT_INELIGIBLE'};
+      const membership = await tx.membership.findUnique({where: {userId_projectId: {userId: account.userId, projectId}}, select: {userId: true}});
+      if (!membership) return {claimed: false as const, reason: 'EMAIL_ACCOUNT_OWNER_NOT_MEMBER'};
+      if (email.sourceType === EmailSourceType.CAMPAIGN) {
+        if (email.campaign?.projectId !== projectId || email.campaign.status !== 'SENDING' || email.workflowExecutionId || email.workflowStepExecutionId) {
+          return {claimed: false as const, reason: 'CAMPAIGN_INACTIVE'};
+        }
+        if (email.campaign.accountBroadcastPausedAt) return {claimed: false as const, reason: 'CAMPAIGN_PAUSED'};
+        if (!await tx.email.findFirst({where: {id: emailId,
+          ...EmailAccountService.campaignTouchFence(projectId, account.id, email.subject, email.body)}, select: {id: true}})) {
+          return {claimed: false as const, reason: 'CAMPAIGN_CONTENT_OR_SENDER_MISMATCH'};
+        }
+      } else if (email.sourceType === EmailSourceType.WORKFLOW) {
+        if (!email.scheduledFor || !email.smtpWindowClosesAt || email.smtpWindowClosesAt <= new Date()) {
+          return {claimed: false as const, reason: 'SMTP_SEND_WINDOW_CLOSED'};
+        }
+        const run = email.workflowExecution;
+        if (!run || run.workflow.projectId !== projectId || !run.workflow.enabled || run.contactId !== email.contactId ||
+          run.emailAccountId !== account.id || run.coldPausedAt || !['RUNNING', 'WAITING'].includes(run.status) || email.campaignId ||
+          email.workflowStepExecution?.executionId !== run.id) {
+          return {claimed: false as const, reason: 'WORKFLOW_EXECUTION_INACTIVE'};
+        }
+      } else {
+        return {claimed: false as const, reason: 'DISPATCH_SOURCE_INVALID'};
+      }
+      if (email.sourceType === EmailSourceType.WORKFLOW && email.workflowExecution?.coldSenderBound) {
+        const current = await tx.email.findFirst({where: {id: email.id, projectId,
+          ...EmailAccountService.workflowTouchFence(projectId, email)}, select: {id: true}});
+        if (!current) return {claimed: false as const, reason: 'COLD_TOUCH_SNAPSHOT_MISMATCH'};
+      // Preserve the original non-cadence behavior; campaign generation is a separate lifecycle.
+      } else if (email.agentId && (!email.workflowStepExecution?.callbackTerminalAt || !email.workflowStepExecution.callbackEventId ||
+        email.workflowStepExecution.status !== 'COMPLETED')) {
+        return {claimed: false as const, reason: 'AGENT_CONTENT_NOT_READY'};
+      }
+      const now = new Date();
+      // SMTP only supplies submission outcomes here, not downstream delivery or complaints.
+      const accountHealth = await this.submissionHealth(tx, projectId, now, {emailAccountId: account.id});
+      const domainHealth = await this.submissionHealth(tx, projectId, now, {emailAccount: {projectId, domainId: account.domainId}});
+      if (accountHealth.unhealthy || domainHealth.unhealthy) {
+        if (accountHealth.unhealthy) await tx.emailAccount.update({where: {id: account.id}, data: {status: 'PAUSED', statusReason: 'SMTP_HEALTH_THRESHOLD'}});
+        if (domainHealth.unhealthy) await tx.domain.update({where: {id: account.domainId}, data: {accountSmtpPausedAt: now}});
+        await tx.event.create({data: {projectId, name: 'email.smtp.health-paused', data: {accountId: account.id,
+          domainId: account.domainId, accountHealth, domainHealth}}});
+        return {claimed: false as const, reason: 'SMTP_HEALTH_THRESHOLD'};
+      }
+      const utcDayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+      const usage = await tx.email.count({where: {projectId, emailAccountId: account.id,
+        OR: [{sentAt: {gte: utcDayStart}}, {status: EmailStatus.SENDING},
+          {smtpOutcome: 'CLOSED_UNKNOWN', smtpSubmissionStartedAt: {gte: utcDayStart}}],
+      }});
+      if (usage >= (account.dailyLimit ?? 40)) return {claimed: false as const, reason: 'EMAIL_ACCOUNT_LIMIT_EXCEEDED'};
+      const messageId = email.rfcMessageId ?? `<${email.id}@${account.domain.domain.toLowerCase()}>`;
+      const changed = await tx.email.updateMany({where: {id: emailId, projectId, status: email.status, sentAt: null},
+        data: {status: EmailStatus.SENDING, requiresAccountSmtp: true, rfcMessageId: messageId, error: null, smtpOutcome: 'CLAIMED'},
+      });
+      return changed.count === 1 ? {claimed: true as const, messageId} : {claimed: false as const, reason: 'DISPATCH_ALREADY_HANDLED'};
+    }, {isolationLevel: Prisma.TransactionIsolationLevel.Serializable});
+  }
+
+  /** Classify an abandoned claim; never requeue an uncertain submission. */
+  public static async recoverAccountDispatch(projectId: string, emailId: string) {
+    const cutoff = new Date(Date.now() - 15 * 60 * 1000);
+    const stale = {id: emailId, projectId, requiresAccountSmtp: true, status: EmailStatus.SENDING,
+      sentAt: null, updatedAt: {lt: cutoff}};
+    const unsubmitted = await prisma.email.updateMany({
+      where: {...stale, smtpSubmissionStartedAt: null, smtpOutcome: 'CLAIMED'},
+      data: {status: EmailStatus.FAILED, smtpOutcome: 'ABANDONED_BEFORE_SUBMISSION', error: 'SMTP_CLAIM_EXPIRED'},
+    });
+    if (unsubmitted.count) return 'ABANDONED_BEFORE_SUBMISSION';
+    const uncertain = await prisma.email.updateMany({
+      where: {...stale, OR: [{smtpOutcome: null}, {smtpOutcome: 'SUBMISSION_STARTED'}]},
+      data: {smtpOutcome: 'AMBIGUOUS', error: 'SMTP_ABANDONED_SUBMISSION_HELD'},
+    });
+    return uncertain.count ? 'AMBIGUOUS' : 'UNCHANGED';
+  }
+
+  /** Bound work per sweep; held ambiguous messages are excluded from subsequent scans. */
+  public static async recoverStaleAccountDispatches() {
+    const cutoff = new Date(Date.now() - 15 * 60 * 1000);
+    const rows = await prisma.email.findMany({
+      where: {requiresAccountSmtp: true, status: EmailStatus.SENDING, sentAt: null, updatedAt: {lt: cutoff},
+        OR: [{smtpOutcome: null}, {smtpOutcome: 'SUBMISSION_STARTED'}, {smtpOutcome: 'CLAIMED', smtpSubmissionStartedAt: null}]},
+      orderBy: [{updatedAt: 'asc'}, {id: 'asc'}], take: 100, select: {id: true, projectId: true},
+    });
+    let recovered = 0;
+    for (const row of rows) {
+      if (await this.recoverAccountDispatch(row.projectId, row.id) !== 'UNCHANGED') recovered++;
+    }
+    return recovered;
+  }
+
+  /** Close an unknown result without declaring delivery or creating a new send. */
+  public static async closeHeldAccountDispatch(projectId: string, accountId: string, emailId: string, actorUserId: string) {
+    return prisma.$transaction(async tx => {
+      const {count} = await tx.email.updateMany({
+        where: {id: emailId, projectId, emailAccountId: accountId, requiresAccountSmtp: true,
+          status: EmailStatus.SENDING, smtpOutcome: 'AMBIGUOUS', sentAt: null},
+        data: {status: EmailStatus.FAILED, smtpOutcome: 'CLOSED_UNKNOWN', error: 'SMTP_UNKNOWN_CLOSED_BY_OPERATOR'},
+      });
+      if (!count) throw new NotAllowed('No matching held SMTP submission');
+      await tx.event.create({data: {projectId, emailId, name: 'email.smtp.unknown-closed', data: {accountId, actorUserId}}});
+      return {outcome: 'CLOSED_UNKNOWN' as const};
+    });
+  }
+
+  /** Internal account transport operation reached by the gated email worker. */
+  public static async dispatchAccountEmail(projectId: string, emailId: string) {
+    const claim = await this.claimAccountDispatch(projectId, emailId);
+    if (!claim.claimed) {
+      if (claim.reason !== 'DISPATCH_ALREADY_HANDLED') {
+        await prisma.email.updateMany({where: {id: emailId, projectId, requiresAccountSmtp: true, sentAt: null,
+          status: {in: [EmailStatus.PENDING, EmailStatus.SCHEDULED]}}, data: {error: claim.reason}});
+      }
+      return claim;
+    }
+
+    // A crash or unexpected exception after the claim leaves SENDING in place.
+    // Never resubmit a claimed row automatically: SMTP may already have accepted it.
+    const result = await EmailAccountService.submitClaimedEmail(projectId, emailId);
+    const accepted = result.state === 'ACCEPTED_BY_SMTP';
+    const held = result.state === 'AMBIGUOUS';
+    if (result.state === 'BLOCKED' && ['SMTP_SUBMISSION_FENCE_DENIED', 'SMTP_MESSAGE_OR_ACCOUNT_INVALID'].includes(result.reason)) {
+      // A cold cadence control may have won after claim and before the marker. Retain the
+      // same touch only for a known control denial, never after submission started.
+      const {count} = await prisma.email.updateMany({where: {id: emailId, projectId, status: 'SENDING',
+        smtpOutcome: 'CLAIMED', smtpSubmissionStartedAt: null, sourceType: 'WORKFLOW',
+        workflowExecution: {coldSenderBound: true, status: {in: ['RUNNING', 'WAITING']}},
+        OR: [{workflowExecution: {coldPausedAt: {not: null}}}, {workflowExecution: {workflow: {enabled: false}}},
+          {project: {disabled: true}}, {emailAccount: {status: 'PAUSED'}},
+          {emailAccount: {domain: {accountSmtpPausedAt: {not: null}}}}, {smtpWindowClosesAt: {lte: new Date()}}]},
+        data: {status: 'SCHEDULED', smtpOutcome: 'BLOCKED', error: result.reason}});
+      if (count) return {claimed: true as const, ...result};
+    }
+    if (result.state === 'BLOCKED' && ['SMTP_SUBMISSION_FENCE_DENIED', 'SMTP_MESSAGE_OR_ACCOUNT_INVALID'].includes(result.reason)) {
+      const {count} = await prisma.email.updateMany({where: {id: emailId, projectId, status: 'SENDING', sourceType: 'CAMPAIGN',
+        smtpOutcome: 'CLAIMED', smtpSubmissionStartedAt: null, campaign: {projectId, status: 'SENDING'},
+        OR: [{campaign: {accountBroadcastPausedAt: {not: null}}}, {project: {disabled: true}},
+          {emailAccount: {status: 'PAUSED'}}, {emailAccount: {domain: {accountSmtpPausedAt: {not: null}}}}]},
+      data: {status: 'SCHEDULED', smtpOutcome: 'BLOCKED', error: result.reason}});
+      if (count) return {claimed: true as const, ...result};
+    }
+    if (result.state === 'RETRYABLE_REJECTION') {
+      const retryAt = new Date(Date.now() + 5 * 60 * 1000);
+      const {count} = await prisma.email.updateMany({where: {id: emailId, projectId, status: EmailStatus.SENDING,
+        rfcMessageId: claim.messageId, smtpOutcome: 'SUBMISSION_STARTED', smtpAttemptCount: {lt: 3},
+        NOT: {workflowExecution: {status: 'CANCELLED'}},
+        OR: [{sourceType: EmailSourceType.CAMPAIGN, campaign: {status: 'SENDING', projectId}}, {smtpWindowClosesAt: {gt: retryAt}}]},
+        data: {status: EmailStatus.SCHEDULED, scheduledFor: retryAt, smtpSubmissionStartedAt: null,
+          smtpOutcome: 'RETRYABLE_REJECTION', error: 'SMTP_RETRY_SCHEDULED'}});
+      if (count) return {claimed: true as const, ...result, retryAt};
+    }
+    await prisma.email.updateMany({
+      where: {id: emailId, projectId, status: EmailStatus.SENDING, sentAt: null, rfcMessageId: claim.messageId,
+        ...(result.state === 'BLOCKED' && result.reason !== 'SMTP_AUTH_FAILED' ? {smtpSubmissionStartedAt: null} : {})},
+      data: accepted ? {status: EmailStatus.SENT, sentAt: new Date(), error: null, smtpOutcome: result.state,
+        providerQueueId: result.providerQueueId ?? null}
+        : {status: held ? EmailStatus.SENDING : EmailStatus.FAILED, smtpOutcome: result.state,
+          error: result.state === 'BLOCKED' ? result.reason : `SMTP_${result.state}`},
+    });
+    return {claimed: true as const, ...result};
+  }
+
   public static async sendTransactionalEmail(params: SendEmailParams): Promise<Email> {
     // Marketing templates should not be sent to unsubscribed contacts even via the transactional API
     if (params.templateId) {

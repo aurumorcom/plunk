@@ -343,8 +343,18 @@ export class ContactService {
     data?: Record<string, unknown>,
     subscribed?: boolean,
     defaultSubscribed: boolean = true,
+    leadOwnerEmail?: string,
   ): Promise<Contact> {
     const normalizedEmail = ContactService.normalizeEmail(email);
+    let ownerId: string | undefined;
+    if (leadOwnerEmail) {
+      const owner = await prisma.user.findFirst({
+        where: {email: leadOwnerEmail.trim().toLowerCase(), memberships: {some: {projectId}}},
+        select: {id: true},
+      });
+      if (!owner) throw new HttpException(400, 'CRM owner must be a user who belongs to this project');
+      ownerId = owner.id;
+    }
 
     const existing = await prisma.contact.findFirst({
       where: {
@@ -367,6 +377,7 @@ export class ContactService {
             // An explicit subscription decision ends any snooze, either way.
             // See SNOOZE_CLEARED_ON_WRITE.
             ...(subscribed !== undefined ? {subscribed, snoozedUntil: null} : {}),
+            ...(ownerId ? {userId: ownerId} : {}),
           },
         });
 
@@ -395,6 +406,7 @@ export class ContactService {
             email: normalizedEmail,
             data: Object.keys(mergedData).length > 0 ? toPrismaJson(mergedData) : Prisma.JsonNull,
             subscribed: subscribed ?? defaultSubscribed,
+            ...(ownerId ? {userId: ownerId} : {}),
           },
         });
 

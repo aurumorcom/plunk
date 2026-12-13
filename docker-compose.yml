@@ -109,7 +109,7 @@ services:
   # ============================================
 
   plunk:
-    image: ghcr.io/useplunk/plunk:latest
+    image: ${PLUNK_IMAGE:-ghcr.io/useplunk/plunk:latest}
     container_name: plunk
     restart: unless-stopped
     environment:
@@ -153,6 +153,12 @@ services:
       AWS_SES_SECRET_ACCESS_KEY: ${AWS_SES_SECRET_ACCESS_KEY}
       SES_CONFIGURATION_SET: ${SES_CONFIGURATION_SET}
       SES_CONFIGURATION_SET_NO_TRACKING: ${SES_CONFIGURATION_SET_NO_TRACKING:-}
+
+      # Optional account connectivity probes; does not enable cold delivery.
+      EMAIL_ACCOUNT_ENCRYPTION_KEY: ${EMAIL_ACCOUNT_ENCRYPTION_KEY:-}
+      AGENT_HEADER_ENCRYPTION_KEY: ${AGENT_HEADER_ENCRYPTION_KEY:-}
+      EMAIL_ACCOUNT_ALLOWED_MAIL_HOSTS: ${EMAIL_ACCOUNT_ALLOWED_MAIL_HOSTS:-}
+      EMAIL_ACCOUNT_IMAP_JOBS_ENABLED: ${EMAIL_ACCOUNT_IMAP_JOBS_ENABLED:-false}
 
       # Custom MAIL FROM subdomain (defaults to 'plunk'; override when
       # plunk.<your-domain> is already used for something else, e.g. a CDN)
@@ -244,6 +250,44 @@ services:
       retries: 3
       start_period: 60s
 
+    networks:
+      - plunk
+
+  imap-connector:
+    profiles: [imap]
+    image: ${PLUNK_IMAGE:-ghcr.io/useplunk/plunk:latest}
+    restart: unless-stopped
+    init: true
+    entrypoint: ["node", "/app/apps/api/dist/jobs/imap-listener.js"]
+    stop_grace_period: 35s
+    mem_limit: 256m
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://plunk:${DB_PASSWORD:-changeme123}@postgres:5432/plunk
+      DIRECT_DATABASE_URL: postgresql://plunk:${DB_PASSWORD:-changeme123}@postgres:5432/plunk
+      REDIS_URL: redis://redis:6379
+      EMAIL_ACCOUNT_IMAP_JOBS_ENABLED: ${EMAIL_ACCOUNT_IMAP_JOBS_ENABLED:-false}
+      EMAIL_ACCOUNT_ENCRYPTION_KEY: ${EMAIL_ACCOUNT_ENCRYPTION_KEY:-}
+      EMAIL_ACCOUNT_ALLOWED_MAIL_HOSTS: ${EMAIL_ACCOUNT_ALLOWED_MAIL_HOSTS:-}
+      IMAP_CONNECTOR_MAX_SESSIONS: ${IMAP_CONNECTOR_MAX_SESSIONS:-8}
+      # Shared API bootstrap validates these values; the connector never uses SES or JWT.
+      API_URI: http://plunk
+      DASHBOARD_URI: http://plunk
+      LANDING_URI: http://plunk
+      WIKI_URI: http://plunk
+      JWT_SECRET: unused-by-imap-connector
+      AWS_SES_REGION: us-east-1
+      AWS_SES_ACCESS_KEY_ID: unused-by-imap-connector
+      AWS_SES_SECRET_ACCESS_KEY: unused-by-imap-connector
+    depends_on:
+      plunk:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8091/ready').then(r=>{if(!r.ok) process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     networks:
       - plunk
 

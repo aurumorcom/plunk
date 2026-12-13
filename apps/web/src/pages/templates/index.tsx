@@ -74,6 +74,7 @@ const TYPE_DESCRIPTIONS: Record<Template['type'], string> = {
   MARKETING: 'Subscribed contacts, includes unsubscribe link',
   TRANSACTIONAL: 'All contacts, no subscription check or footer',
   HEADLESS: 'Subscribed contacts, no Plunk footer',
+  COLD: 'Cold outreach template',
 };
 
 function TypeBadge({type}: {type: Template['type']}) {

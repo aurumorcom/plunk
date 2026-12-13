@@ -20,6 +20,7 @@ import {prisma} from '../database/prisma.js';
 import {HttpException} from '../exceptions/index.js';
 import {DASHBOARD_URI} from '../app/constants.js';
 
+import {ColdWorkflowService, isColdWorkflowConfig} from './ColdWorkflowService.js';
 import {ContactFieldService} from './ContactFieldService.js';
 import {EmailService} from './EmailService.js';
 import {NtfyService} from './NtfyService.js';
@@ -49,6 +50,25 @@ type WorkflowStepWithTransitions = WorkflowStep & {
 };
 
 export class WorkflowExecutionService {
+  /** Called in the same transaction as receipt processing, never from an unscoped reply. */
+  public static async stopOnAccountReply(tx: Prisma.TransactionClient, input: {
+    projectId: string; accountId: string; contactId: string; executionId: string;
+  }) {
+    const {projectId, accountId, contactId, executionId} = input;
+    const {count} = await tx.workflowExecution.updateMany({
+      where: {id: executionId, contactId, contact: {projectId}, workflow: {projectId}, emailAccountId: accountId,
+        status: {in: ['RUNNING', 'WAITING']}},
+      data: {status: 'CANCELLED', exitReason: 'HUMAN_REPLY', completedAt: new Date(), coldNextActionAt: null},
+    });
+    if (!count) return false;
+    await ColdWorkflowService.stopAgentWaits(tx, [executionId], 'HUMAN_REPLY');
+    await tx.email.updateMany({
+      where: {projectId, contactId, workflowExecutionId: executionId, emailAccountId: accountId,
+        sourceType: 'WORKFLOW', status: {in: ['PENDING', 'SCHEDULED']}},
+      data: {status: 'CANCELLED', error: 'HUMAN_REPLY'},
+    });
+    return true;
+  }
   /**
    * Process a single step execution
    * This is the main entry point for executing workflow steps
@@ -96,17 +116,39 @@ export class WorkflowExecutionService {
       return;
     }
 
+    if (initialExecution.coldPausedAt) return;
+    const current = initialExecution.workflow.steps.find(s => s.id === stepId);
+    const managedTouch = current?.type === 'SEND_EMAIL' && initialExecution.currentStepId === stepId &&
+      initialExecution.coldSenderBound && initialExecution.coldNextActionAt && await prisma.workflowStepExecution.findFirst({
+        where: {executionId, stepId, status: 'WAITING', OR: [{agentDefinitionId: {not: null}}, {emails: {some: {requiresAccountSmtp: true}}}]},
+        select: {id: true},
+      });
+    if (current?.type === 'SEND_EMAIL' && (isColdWorkflowConfig(current.config) || managedTouch)) {
+      const next = await ColdWorkflowService.tick(executionId, stepId, result =>
+        this.selectNextStep(initialExecution, current, result)?.id ?? null);
+      if (next) await this.processStepExecution(executionId, next);
+      return;
+    }
+    if (initialExecution.coldNextActionAt && (initialExecution.currentStepId !== stepId || initialExecution.coldNextActionAt > new Date())) return;
+    if (current?.type === 'DELAY' && initialExecution.workflow.steps.some(s => s.type === 'SEND_EMAIL' && isColdWorkflowConfig(s.config))) {
+      const {amount, unit} = WorkflowStepConfigSchemas.delay.parse(current.config);
+      const delayMs = amount * {minutes: 60_000, hours: 3_600_000, days: 86_400_000}[unit];
+      const next = current.outgoingTransitions[0]?.toStep;
+      // A terminal delay has no subsequent cold touch; retain its existing behavior.
+      if (next) {
+        await ColdWorkflowService.scheduleDelay(executionId, stepId, next.id, delayMs);
+        return;
+      }
+    }
+
     if (initialExecution.workflow.project.disabled) {
       signale.warn(
         `[WORKFLOW] Project ${initialExecution.workflow.projectId} (${initialExecution.workflow.project.name}) is disabled, cancelling workflow execution ${executionId}`,
       );
-      await prisma.workflowExecution.update({
-        where: {id: executionId},
-        data: {
-          status: WorkflowExecutionStatus.CANCELLED,
-          completedAt: new Date(),
-          exitReason: 'Project disabled',
-        },
+      await this.updateUnlessCancelled(executionId, {
+        status: WorkflowExecutionStatus.CANCELLED,
+        completedAt: new Date(),
+        exitReason: 'Project disabled',
       });
       return;
     }
@@ -284,34 +326,18 @@ export class WorkflowExecutionService {
           : {status: StepExecutionStatus.FAILED, completedAt: new Date(), error: message},
       });
 
-      const failedExecution = await prisma.workflowExecution.update({
-        where: {id: executionId},
-        data: {
-          status: WorkflowExecutionStatus.FAILED,
-          completedAt: new Date(),
-        },
-        include: {
-          workflow: {
-            select: {
-              name: true,
-              project: {
-                select: {name: true, id: true},
-              },
-            },
-          },
-          contact: {
-            select: {email: true},
-          },
-        },
-      });
-
-      await NtfyService.notifyWorkflowExecutionFailed(
-        failedExecution.workflow.name,
-        failedExecution.workflow.project.name,
-        failedExecution.workflow.project.id,
-        failedExecution.contact.email,
-        message,
-      );
+      if (await this.updateUnlessCancelled(executionId, {
+        status: WorkflowExecutionStatus.FAILED,
+        completedAt: new Date(),
+      })) {
+        await NtfyService.notifyWorkflowExecutionFailed(
+          initialExecution.workflow.name,
+          initialExecution.workflow.project.name,
+          initialExecution.workflow.project.id,
+          initialExecution.contact.email,
+          message,
+        );
+      }
 
       throw error;
     }
@@ -409,12 +435,9 @@ export class WorkflowExecutionService {
       }
     } else {
       // No transitions, complete workflow
-      await prisma.workflowExecution.update({
-        where: {id: stepExecution.executionId},
-        data: {
-          status: WorkflowExecutionStatus.COMPLETED,
-          completedAt: new Date(),
-        },
+      await this.updateUnlessCancelled(stepExecution.executionId, {
+        status: WorkflowExecutionStatus.COMPLETED,
+        completedAt: new Date(),
       });
     }
   }
@@ -754,8 +777,9 @@ export class WorkflowExecutionService {
       },
     });
 
-    // Update workflow execution to waiting (a cancelled one stays cancelled; what is queued below then does nothing)
-    await this.updateUnlessCancelled(_execution.id, {status: WorkflowExecutionStatus.WAITING});
+    // Once the legacy event wait is registered, its event and timeout handlers own the wake-up.
+    await this.updateUnlessCancelled(_execution.id, {status: WorkflowExecutionStatus.WAITING,
+      ...(_execution.coldNextActionAt ? {coldNextActionAt: null, coldDeferReason: null} : {})});
 
     if (timeout && timeout > 0) {
       const timeoutMs = timeout * 1000;
@@ -1050,17 +1074,26 @@ export class WorkflowExecutionService {
     },
   });
 
+  /** SSRF-safe outbound fetch shared by external Agent integrations. */
+  public static safeExternalFetch(url: string, options: RequestInit): Promise<Response> {
+    // Agent requests contain credential headers and a callback secret: never forward them on redirects.
+    return WorkflowExecutionService.safeFetch(url, options, false);
+  }
+
   /**
    * SSRF-safe fetch. Connects only to non-internal addresses (see webhookAgent)
    * and manually follows redirects so each hop goes through the same check.
    */
-  private static async safeFetch(url: string, options: RequestInit): Promise<Response> {
+  private static async safeFetch(url: string, options: RequestInit, followRedirects = true): Promise<Response> {
     const MAX_REDIRECTS = 5;
     let currentUrl = url;
 
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
       const parsed = new URL(currentUrl);
 
+      if (!followRedirects && (parsed.protocol !== 'https:' || parsed.username || parsed.password)) {
+        throw new Error('Agent endpoint must be HTTPS without URL credentials');
+      }
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
         throw new Error(`Webhook URL scheme not allowed: ${parsed.protocol}`);
       }
@@ -1082,7 +1115,7 @@ export class WorkflowExecutionService {
           ...options,
           dispatcher: WorkflowExecutionService.webhookAgent,
           redirect: 'manual',
-          signal: AbortSignal.timeout(10_000),
+          signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
         });
       } catch (error) {
         // fetch wraps connection errors as "fetch failed"; surface the real reason
@@ -1092,7 +1125,7 @@ export class WorkflowExecutionService {
         throw error;
       }
 
-      if (response.status >= 300 && response.status < 400) {
+      if (followRedirects && response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
         // Release the redirect's body so its socket goes back to the keep-alive pool
         await response.body?.cancel();
@@ -1294,31 +1327,32 @@ export class WorkflowExecutionService {
     currentStep: WorkflowStepWithTransitions,
     stepResult: StepResult,
   ): Promise<void> {
-    const transitions = currentStep.outgoingTransitions || [];
-
-    if (transitions.length === 0) {
-      // No more steps, complete the workflow
-      await prisma.workflowExecution.update({
-        where: {id: execution.id},
-        data: {
-          status: WorkflowExecutionStatus.COMPLETED,
-          completedAt: new Date(),
-          currentStepId: null,
-        },
+    const nextStep = this.selectNextStep(execution, currentStep, stepResult);
+    const coldTarget = nextStep?.type === 'SEND_EMAIL' && isColdWorkflowConfig(nextStep.config);
+    const coldWake = coldTarget || execution.coldNextActionAt
+      ? {coldNextActionAt: coldTarget ? new Date() : null, coldDeferReason: null} : {};
+    if (!nextStep) {
+      await this.updateUnlessCancelled(execution.id, {
+        status: WorkflowExecutionStatus.COMPLETED,
+        completedAt: new Date(),
+        currentStepId: null,
+        ...coldWake,
       });
       return;
     }
+    if (!(await this.updateUnlessCancelled(execution.id, {
+      currentStepId: nextStep.id, status: WorkflowExecutionStatus.RUNNING, ...coldWake,
+    }))) return;
+    await this.processStepExecution(execution.id, nextStep.id);
+  }
 
-    // Find the appropriate transition based on conditions
-    let nextStep = null;
-
-    for (const transition of transitions) {
+  private static selectNextStep(execution: WorkflowExecutionWithRelations, currentStep: WorkflowStepWithTransitions, stepResult: StepResult) {
+    for (const transition of currentStep.outgoingTransitions ?? []) {
       const condition = transition.condition;
 
       // If no condition, always follow
       if (!condition) {
-        nextStep = transition.toStep;
-        break;
+        return transition.toStep;
       }
 
       // For CONDITION steps, check the branch
@@ -1330,41 +1364,15 @@ export class WorkflowExecutionService {
         'branch' in condition &&
         condition.branch === stepResult.branch
       ) {
-        nextStep = transition.toStep;
-        break;
+        return transition.toStep;
       }
 
       // For other conditional logic
       if (this.evaluateTransitionCondition(condition, stepResult, execution)) {
-        nextStep = transition.toStep;
-        break;
+        return transition.toStep;
       }
     }
-
-    if (!nextStep) {
-      // No valid transition found, complete workflow
-      await prisma.workflowExecution.update({
-        where: {id: execution.id},
-        data: {
-          status: WorkflowExecutionStatus.COMPLETED,
-          completedAt: new Date(),
-          currentStepId: null,
-        },
-      });
-      return;
-    }
-
-    if (
-      !(await this.updateUnlessCancelled(execution.id, {
-        currentStepId: nextStep.id,
-        status: WorkflowExecutionStatus.RUNNING,
-      }))
-    ) {
-      return;
-    }
-
-    // All steps are processed immediately - DELAY and WAIT_FOR_EVENT will pause the workflow internally
-    await this.processStepExecution(execution.id, nextStep.id);
+    return null;
   }
 
   /**
@@ -1377,7 +1385,7 @@ export class WorkflowExecutionService {
     data: Prisma.WorkflowExecutionUncheckedUpdateManyInput,
   ): Promise<boolean> {
     const {count} = await prisma.workflowExecution.updateMany({
-      where: {id: executionId, status: {not: WorkflowExecutionStatus.CANCELLED}},
+      where: {id: executionId, status: {not: WorkflowExecutionStatus.CANCELLED}, coldPausedAt: null},
       data,
     });
 

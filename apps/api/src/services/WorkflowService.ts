@@ -15,6 +15,7 @@ import {prisma} from '../database/prisma.js';
 import {BadRequest, ConflictError, HttpException} from '../exceptions/index.js';
 import type {ListSort} from '../utils/listSort.js';
 
+import {ColdWorkflowService} from './ColdWorkflowService.js';
 import {ContactFieldService} from './ContactFieldService.js';
 import {EventService} from './EventService.js';
 import {NtfyService} from './NtfyService.js';
@@ -487,6 +488,7 @@ export class WorkflowService {
       const stepIdMap = new Map<string, string>();
 
       for (const step of source.steps) {
+        await ColdWorkflowService.validateReferences(tx, projectId, step.type, step.config, step.templateId, step.agentId);
         const created = await tx.workflowStep.create({
           data: {
             workflowId: newWorkflow.id,
@@ -543,6 +545,7 @@ export class WorkflowService {
       }
     }
 
+    await ColdWorkflowService.validateReferences(prisma, projectId, data.type, data.config, data.templateId);
     await this.validateStepTemplate(projectId, data.templateId);
 
     const newStep = await prisma.workflowStep.create({
@@ -622,6 +625,8 @@ export class WorkflowService {
       }
     }
 
+    await ColdWorkflowService.validateReferences(prisma, projectId, step.type,
+      data.config === undefined ? step.config : data.config, data.templateId === undefined ? step.templateId : data.templateId, step.agentId);
     await this.validateStepTemplate(projectId, data.templateId);
 
     const updateData: Prisma.WorkflowStepUpdateInput = {};
@@ -883,6 +888,7 @@ export class WorkflowService {
       );
     }
 
+    await ColdWorkflowService.validateReferences(prisma, projectId, data.type, data.config, data.templateId);
     await this.validateStepTemplate(projectId, data.templateId);
 
     return prisma.$transaction(async tx => {
@@ -1250,6 +1256,7 @@ export class WorkflowService {
         },
         currentStep: true,
         stepExecutions: {
+          omit: {callbackTokenHash: true, agentInvocation: true, agentFallback: true, agentResult: true},
           include: {
             step: {
               select: {
@@ -1275,17 +1282,23 @@ export class WorkflowService {
     projectId: string,
     workflowId: string,
     executionId: string,
+    actorUserId?: string | null,
   ): Promise<WorkflowExecution> {
-    // Verify execution exists
-    await this.getExecution(projectId, workflowId, executionId);
-
-    return prisma.workflowExecution.update({
-      where: {id: executionId},
-      data: {
-        status: WorkflowExecutionStatus.CANCELLED,
-        completedAt: new Date(),
-        exitReason: 'Cancelled by user',
-      },
+    return prisma.$transaction(async tx => {
+      await ColdWorkflowService.lockRun(tx, executionId);
+      const run = await tx.workflowExecution.findFirst({where: {id: executionId, workflowId, workflow: {projectId}, contact: {projectId}}});
+      if (!run) throw new HttpException(404, 'Workflow execution not found');
+      if (['CANCELLED', 'COMPLETED', 'FAILED'].includes(run.status)) return run;
+      const updated = await tx.workflowExecution.update({where: {id: executionId}, data: {
+        status: 'CANCELLED', completedAt: new Date(), exitReason: 'Cancelled by user', coldNextActionAt: null,
+      }});
+      await ColdWorkflowService.stopAgentWaits(tx, [executionId], 'WORKFLOW_CANCELLED');
+      await tx.email.updateMany({where: {projectId, workflowExecutionId: executionId, sourceType: 'WORKFLOW',
+        requiresAccountSmtp: true, status: {in: ['PENDING', 'SCHEDULED']}}, data: {status: 'CANCELLED', error: 'WORKFLOW_CANCELLED'}});
+      if (run.coldSenderBound || run.coldNextActionAt || run.coldPausedAt) {
+        await tx.event.create({data: {projectId, name: 'workflow.cold.cancelled', data: {executionId, workflowId, actorUserId: actorUserId ?? null}}});
+      }
+      return updated;
     });
   }
 
@@ -1293,21 +1306,20 @@ export class WorkflowService {
     // Verify workflow exists and belongs to project
     await this.get(projectId, workflowId);
 
-    const result = await prisma.workflowExecution.updateMany({
-      where: {
-        workflowId,
-        status: {
-          in: [WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.WAITING],
-        },
-      },
-      data: {
-        status: WorkflowExecutionStatus.CANCELLED,
-        completedAt: new Date(),
-        exitReason: 'Cancelled by user (bulk cancel)',
-      },
+    return prisma.$transaction(async tx => {
+      const runs = await tx.workflowExecution.updateManyAndReturn({
+        where: {workflowId, workflow: {projectId}, contact: {projectId}, status: {in: ['RUNNING', 'WAITING']}},
+        data: {status: 'CANCELLED', completedAt: new Date(), exitReason: 'Cancelled by user (bulk cancel)', coldNextActionAt: null},
+        select: {id: true},
+      });
+      if (runs.length) {
+        await ColdWorkflowService.stopAgentWaits(tx, runs.map(run => run.id), 'WORKFLOW_CANCELLED');
+        await tx.email.updateMany({where: {projectId, workflowExecutionId: {in: runs.map(run => run.id)},
+          sourceType: 'WORKFLOW', requiresAccountSmtp: true, status: {in: ['PENDING', 'SCHEDULED']}},
+        data: {status: 'CANCELLED', error: 'WORKFLOW_CANCELLED'}});
+      }
+      return {cancelled: runs.length};
     });
-
-    return {cancelled: result.count};
   }
 
   /**

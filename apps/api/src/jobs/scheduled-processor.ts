@@ -34,6 +34,11 @@ export function createScheduledCampaignWorker() {
         return;
       }
 
+      if (campaign.accountBroadcastConfig) {
+        await CampaignService.advanceBroadcast(campaign.projectId, campaignId);
+        return;
+      }
+
       if (campaign.project.disabled) {
         signale.warn(
           `[SCHEDULED-PROCESSOR] Project ${campaign.projectId} (${campaign.project.name}) is disabled, cancelling campaign ${campaignId}`,

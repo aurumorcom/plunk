@@ -31,7 +31,7 @@ export interface WorkflowExecutionWithDetails extends WorkflowExecution {
   workflow: Workflow;
   contact: {id: string; email: string};
   currentStep?: WorkflowStep | null;
-  stepExecutions: WorkflowStepExecution[];
+  stepExecutions: Omit<WorkflowStepExecution, 'callbackTokenHash' | 'agentInvocation' | 'agentFallback' | 'agentResult'>[];
 }
 
 /**
