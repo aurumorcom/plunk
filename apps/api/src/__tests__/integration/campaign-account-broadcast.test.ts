@@ -7,10 +7,14 @@ import request from 'supertest';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {factories, getPrismaClient} from '../../../../../test/helpers';
-import {Callbacks} from '../../controllers/Callbacks.js';
+import {API_URI, DASHBOARD_URI} from '../../app/constants.js';
+import {AgentCallbacks} from '../../controllers/Agents.js';
 import {Campaigns} from '../../controllers/Campaigns.js';
+import {Contacts} from '../../controllers/Contacts.js';
+import {Unsubscribe} from '../../controllers/Unsubscribe.js';
 import {HttpException} from '../../exceptions/index.js';
 import {processEmailJob} from '../../jobs/email-processor.js';
+import {recoverAccountEmail} from '../../jobs/account-email-recovery-processor.js';
 import {requeueOverdueScheduledEmails} from '../../jobs/scheduled-email-sweep-processor.js';
 import {AgentService} from '../../services/AgentService.js';
 import {CampaignService} from '../../services/CampaignService.js';
@@ -30,17 +34,18 @@ async function seed() {
   const {project, user} = await factories.createUserWithProject();
   const projectId = project.id;
   const domain = await factories.createDomain({projectId, domain: 'sender.fixture.test'});
-  const addAccount = async (name: string, dailyLimit = 1) => {
+  const addAccount = async (name: string, dailyLimit = 1, userId = user.id) => {
     const from = `${name}@${domain.domain}`;
-    const account = await prisma.emailAccount.create({data: {projectId, userId: user.id, domainId: domain.id,
+    const account = await prisma.emailAccount.create({data: {projectId, userId, domainId: domain.id,
       from, fromName: name, dailyLimit, inboundEnabled: false}});
     await EmailAccountService.update(projectId, account.id, {smtp: {host, port: 465, security: 'TLS',
       authMethod: 'PASSWORD', username: from}, smtpPassword: 'fixture-only-password'});
     await prisma.emailAccount.update({where: {id: account.id}, data: {status: 'ACTIVE', smtpVerifiedAt: new Date()}});
-    await EmailAccountService.authorizeSmtpSender(projectId, account.id, user.id);
+    await EmailAccountService.authorizeSmtpSender(projectId, account.id, userId);
     return account;
   };
-  const contact = (name: string) => prisma.contact.create({data: {projectId, email: `${name}@recipient.fixture.test`, subscribed: true}});
+  const contact = (name: string, options: {id?: string; userId?: string} = {}) =>
+    prisma.contact.create({data: {projectId, email: `${name}@recipient.fixture.test`, ...options}});
   const campaign = await prisma.campaign.create({data: {projectId, name: 'Synthetic broadcast',
     from: 'unused@sender.fixture.test', subject: 'Fallback subject', body: '<p>Fallback copy</p>'}});
   const emails = () => prisma.email.findMany({where: {campaignId: campaign.id}, orderBy: {contactId: 'asc'}});
@@ -57,7 +62,13 @@ async function seed() {
   const batch = vi.spyOn(QueueService, 'queueCampaignBatch').mockResolvedValue({} as never);
   const sendMail = vi.fn().mockResolvedValue({accepted: ['fixture'], response: '250 2.0.0 OK: queued as campaign-fixture'});
   vi.spyOn(nodemailer, 'createTransport').mockReturnValue({sendMail, close: vi.fn()} as never);
-  return {projectId, user, campaign, addAccount, contact, configure, emails, current, run, send, due, generation, agent, enqueue, batch, sendMail};
+  const deferred = () => prisma.campaignDeferredRecipient.findMany({where: {campaignId: campaign.id}, orderBy: {contactId: 'asc'}});
+  const retryDue = async () => {
+    await prisma.campaignDeferredRecipient.updateMany({where: {campaignId: campaign.id}, data: {retryAt: new Date(0)}});
+    await due();
+  };
+  return {projectId, user, campaign, addAccount, contact, configure, emails, current, run, send, due, generation, agent,
+    enqueue, batch, sendMail, deferred, retryDue};
 }
 
 class CallbackApi extends Server {
@@ -65,7 +76,7 @@ class CallbackApi extends Server {
     super();
     this.app.use(express.json({verify: (req, _res, buf) => Object.assign(req, {rawBody: buf})}));
     this.app.use(cookies());
-    this.addControllers([new Callbacks(), new Campaigns()]);
+    this.addControllers([new AgentCallbacks(), new Campaigns(), new Contacts(), new Unsubscribe()]);
     const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
       res.status(error instanceof HttpException ? error.code : 500).json({message: error.message});
     };
@@ -92,7 +103,7 @@ describe('opt-in account broadcasts (PostgreSQL)', () => {
     const preflight = await CampaignService.broadcastStatus(f.projectId, f.campaign.id, true);
     expect(preflight).toMatchObject({ready: true, status: 'DRAFT', recipients: 1});
     expect(preflight).not.toHaveProperty('dispatchEnabled');
-    expect(await CampaignService.recoverAccountBroadcasts()).toBe(0);
+    expect((await recoverAccountEmail()).queuedCampaigns).toBe(0);
     expect(await f.emails()).toEqual([]);
     await f.send();
     await f.run();
@@ -100,14 +111,83 @@ describe('opt-in account broadcasts (PostgreSQL)', () => {
     expect(f.sendMail).toHaveBeenCalledOnce();
     expect((await f.emails())[0]).toMatchObject({status: 'SENT', smtpOutcome: 'ACCEPTED_BY_SMTP'});
   });
-+
+  it('uses the persisted Email ID for static preference links and attributes the opt-out once', async () => {
+    const f = await seed();
+    const account = await f.addAccount('ready');
+    const contact = await f.contact('preferences');
+    const literal = '<a href="https://sender.fixture.test/opt-out">Literal</a>';
+    await prisma.contact.update({
+      where: {id: contact.id},
+      data: {data: {subscribeUrl: 'overridden', unsubscribeUrl: 'overridden', manageUrl: 'overridden'}},
+    });
+    await prisma.campaign.update({
+      where: {id: f.campaign.id},
+      data: {
+        subject: '{{ manageUrl }}',
+        body: `<a href="{{unsubscribeUrl}}">Leave</a><a href="{{subscribeUrl}}">Join</a><a href="{{manageUrl}}">Manage</a>${literal}`,
+      },
+    });
+    await f.configure(account.id);
+    await f.send();
+    await f.run();
+    const [row] = await f.emails();
+    const query = `?e=${row!.id}`;
+    const path = `/unsubscribe/${contact.id}`;
+    const leave = `${DASHBOARD_URI}${path}${query}`;
+    const join = `${DASHBOARD_URI}/subscribe/${contact.id}${query}`;
+    const manage = `${DASHBOARD_URI}/manage/${contact.id}${query}`;
+    const body = `<a href="${leave}">Leave</a><a href="${join}">Join</a><a href="${manage}">Manage</a>${literal}`;
+    expect(row).toMatchObject({subject: manage, body});
+
+    await processEmailJob(row!.id);
+    expect(f.sendMail).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      subject: manage,
+      html: `${body}<p><a href="${leave}">Unsubscribe</a></p>`,
+      headers: expect.objectContaining({
+        'List-Unsubscribe': `<${API_URI}${path}${query}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      }),
+    }));
+
+    const api = request(new CallbackApi().application);
+    await api.get(`${path}${query}`).expect(302).expect('Location', leave);
+    // The dashboard confirmation forwards the query from the rendered body link.
+    await api.post(`/contacts/public/${contact.id}/unsubscribe${new URL(leave).search}`).expect(200);
+    await api.post(`${path}${query}`).expect(200);
+    expect(await prisma.contact.findUniqueOrThrow({where: {id: contact.id}})).toMatchObject({subscribed: false});
+    expect(await prisma.event.findMany({where: {projectId: f.projectId, name: 'contact.unsubscribed'}})).toMatchObject([
+      {contactId: contact.id, emailId: row!.id},
+    ]);
+    expect(await f.emails()).toMatchObject([{id: row!.id, status: 'SENT', body, unsubscribedAt: expect.any(Date)}]);
+    expect(await f.current()).toMatchObject({unsubscribedCount: 1});
+  });
+
+  it('does not retrofit historical queued broadcast HTML', async () => {
+    const f = await seed();
+    const account = await f.addAccount('ready');
+    const contact = await f.contact('historical');
+    await f.configure(account.id);
+    await f.send();
+    await f.run();
+    const [row] = await f.emails();
+    const leave = `${DASHBOARD_URI}/unsubscribe/${contact.id}`;
+    const body = `<a href="${leave}">Historical link</a><p>{{email}}</p>`;
+    await prisma.email.update({where: {id: row!.id}, data: {body}});
+
+    await processEmailJob(row!.id);
+    expect(f.sendMail).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      html: `${body}<p><a href="${leave}?e=${row!.id}">Unsubscribe</a></p>`,
+    }));
+    expect(await f.emails()).toMatchObject([{id: row!.id, body, status: 'SENT'}]);
+  });
+
   it('rotates over available capacity, skips suppression and never rewrites attribution on replay', async () => {
     const f = await seed();
     const a = await f.addAccount('a');
     const b = await f.addAccount('b');
     const paused = await f.addAccount('paused');
     await prisma.emailAccount.update({where: {id: paused.id}, data: {status: 'PAUSED'}});
-    const recipients = await Promise.all(['first', 'second', 'third', 'suppressed'].map(f.contact));
+    const recipients = await Promise.all(['first', 'second', 'third', 'suppressed'].map(name => f.contact(name)));
     const suppressed = recipients[3]!;
     await prisma.email.create({data: {projectId: f.projectId, contactId: suppressed.id, sourceType: 'TRANSACTIONAL',
       from: a.from, subject: 'Fixture', body: 'Fixture', bouncedAt: new Date()}});
@@ -121,32 +201,236 @@ describe('opt-in account broadcasts (PostgreSQL)', () => {
     expect(rows).toHaveLength(2);
     expect(new Set(rows.map(row => row.emailAccountId))).toEqual(new Set([a.id, b.id]));
     expect(rows.every(row => row.requiresAccountSmtp && row.contactId !== suppressed.id && !row.workflowExecutionId)).toBe(true);
-    expect(await f.current()).toMatchObject({accountBroadcastReason: 'EMAIL_ACCOUNT_LIMIT_EXCEEDED', accountBroadcastFanoutDone: false});
+    expect(await f.current()).toMatchObject({accountBroadcastReason: 'EMAIL_ACCOUNT_LIMIT_EXCEEDED',
+      accountBroadcastScanExhausted: true, accountBroadcastFanoutDone: false, accountBroadcastSkipped: 1});
+    expect(await f.deferred()).toMatchObject([{reason: 'EMAIL_ACCOUNT_LIMIT_EXCEEDED'}]);
     expect(rows.map(row => row.from).sort()).toEqual([a.from, b.from].sort());
     expect(rows.map(row => row.campaignSenderAccountId).sort()).toEqual([a.id, b.id].sort());
     await prisma.emailAccount.delete({where: {id: a.id}});
     expect((await f.emails()).find(row => row.campaignSenderAccountId === a.id)).toMatchObject({emailAccountId: null, from: a.from});
   });
 
+  it('scans past a paused owner across pages and retries without changing affinity', async () => {
+    const f = await seed();
+    const blockedSender = await f.addAccount('blocked', 100);
+    const teammate = await factories.createUser();
+    await prisma.membership.create({data: {projectId: f.projectId, userId: teammate.id, role: 'MEMBER'}});
+    const ready = await f.addAccount('ready', 100, teammate.id);
+    await prisma.emailAccount.update({where: {id: blockedSender.id}, data: {status: 'PAUSED'}});
+    const blocked = await f.contact('blocked', {id: '00-blocked', userId: f.user.id});
+    await prisma.contact.createMany({data: Array.from({length: 20}, (_, i) => ({
+      projectId: f.projectId, id: `01-ready-${String(i).padStart(2, '0')}`, email: `ready-${i}@recipient.fixture.test`,
+    }))});
+    await CampaignService.configureBroadcast(f.projectId, f.campaign.id, {version: 1,
+      sender: {mode: 'ROTATE', emailAccountIds: [blockedSender.id, ready.id]}, content: {mode: 'STATIC'}});
+    await f.send();
+    f.batch.mockRejectedValueOnce(new Error('queue offline'));
+    await f.run();
+    expect(await f.emails()).toHaveLength(19);
+    expect(f.batch).toHaveBeenLastCalledWith(expect.objectContaining({campaignId: f.campaign.id}),
+      `account-broadcast-${f.campaign.id}-01-ready-18`);
+    expect(await f.current()).toMatchObject({accountBroadcastCursor: '01-ready-18', accountBroadcastScanExhausted: false,
+      accountBroadcastReason: null});
+    await Promise.all([f.run(), f.run()]);
+    expect((await f.emails()).map(row => row.emailAccountId)).toEqual(Array(20).fill(ready.id));
+    const [row] = await f.deferred();
+    expect(row).toMatchObject({contactId: blocked.id, reason: 'EMAIL_ACCOUNT_INELIGIBLE'});
+    expect(await f.current()).toMatchObject({accountBroadcastCursor: '01-ready-19', accountBroadcastScanExhausted: true,
+      accountBroadcastNextAt: row!.retryAt, accountBroadcastFanoutDone: false});
+    expect(f.batch).toHaveBeenCalledTimes(2); // Arm and one fresh-page wake; no deferred-only wake.
+    await prisma.emailAccount.update({where: {id: blockedSender.id}, data: {status: 'ACTIVE'}});
+    await f.run();
+    expect(await f.deferred()).toEqual([row]);
+    await f.retryDue();
+    await Promise.all([f.run(), f.run()]);
+    expect(await f.deferred()).toEqual([]);
+    const rows = await f.emails();
+    expect(rows).toHaveLength(21);
+    expect(rows.find(email => email.contactId === blocked.id)).toMatchObject({emailAccountId: blockedSender.id});
+    expect(await f.current()).toMatchObject({accountBroadcastFanoutDone: true, accountBroadcastSkipped: 0, totalRecipients: 21});
+  });
+
+  it('allocates a full page to each lane with older work first when capacity is scarce', async () => {
+    const f = await seed();
+    const account = await f.addAccount('paused', 39);
+    await prisma.emailAccount.update({where: {id: account.id}, data: {status: 'PAUSED'}});
+    const ids = Array.from({length: 40}, (_, i) => `recipient-${String(i).padStart(2, '0')}`);
+    await prisma.contact.createMany({data: ids.map(id => ({projectId: f.projectId, id, email: `${id}@recipient.fixture.test`}))});
+    await f.configure(account.id);
+    await f.send();
+    await f.run();
+    expect((await f.deferred()).map(({contactId}) => contactId)).toEqual(ids.slice(0, 20));
+    await prisma.emailAccount.update({where: {id: account.id}, data: {status: 'ACTIVE'}});
+    await f.retryDue();
+    await f.run();
+    expect((await f.emails()).map(({contactId}) => contactId)).toEqual(ids.slice(0, 39));
+    expect(await f.deferred()).toMatchObject([{contactId: ids[39], reason: 'EMAIL_ACCOUNT_LIMIT_EXCEEDED'}]);
+    expect(await f.current()).toMatchObject({accountBroadcastCursor: ids[39], accountBroadcastScanExhausted: false});
+    await f.run(); // Short terminal fresh page, without reprocessing the future-due row.
+    expect(await f.current()).toMatchObject({accountBroadcastScanExhausted: true, accountBroadcastFanoutDone: false});
+    expect(await f.emails()).toHaveLength(39);
+  });
+
+  it('rolls back materialization and deferrals if the watermark update fails', async () => {
+    const f = await seed();
+    const account = await f.addAccount('ready');
+    await f.contact('first', {id: 'first'});
+    await f.contact('second', {id: 'second'});
+    await f.configure(account.id);
+    await f.send();
+    await prisma.$executeRaw`ALTER TABLE campaigns ADD CONSTRAINT fixture_no_scan CHECK (NOT "accountBroadcastScanExhausted")`;
+    try {
+      await expect(f.run()).rejects.toThrow('fixture_no_scan');
+      expect(await f.current()).toMatchObject({status: 'SCHEDULED', accountBroadcastCursor: null, accountBroadcastSkipped: 0});
+      expect(await f.emails()).toEqual([]);
+      expect(await f.deferred()).toEqual([]);
+      expect(f.enqueue).not.toHaveBeenCalled();
+    } finally {
+      await prisma.$executeRaw`ALTER TABLE campaigns DROP CONSTRAINT fixture_no_scan`;
+    }
+    await f.run();
+    expect(await f.emails()).toMatchObject([{contactId: 'first'}]);
+    expect(await f.deferred()).toMatchObject([{contactId: 'second'}]);
+  });
+
+  it('retains retry dates over pause/resume, resolves suppression once, and clears work on cancel', async () => {
+    const f = await seed();
+    const account = await f.addAccount('paused');
+    await prisma.emailAccount.update({where: {id: account.id}, data: {status: 'PAUSED'}});
+    const suppressed = await f.contact('suppressed');
+    const deleted = await f.contact('deleted');
+    await f.contact('remaining');
+    await f.configure(account.id);
+    await f.send();
+    await f.run();
+    const backlog = await f.deferred();
+    expect(backlog).toHaveLength(3);
+    expect(await f.emails()).toHaveLength(0);
+    await CampaignService.controlBroadcast(f.projectId, f.campaign.id, 'pause', f.user.id);
+    await f.run();
+    expect(await f.deferred()).toEqual(backlog);
+    await CampaignService.controlBroadcast(f.projectId, f.campaign.id, 'resume', f.user.id);
+    await f.run();
+    expect(await f.deferred()).toEqual(backlog);
+    await prisma.contact.update({where: {id: suppressed.id}, data: {subscribed: false}});
+    await prisma.contact.delete({where: {id: deleted.id}});
+    expect(await f.deferred()).toHaveLength(2);
+    await f.retryDue();
+    await Promise.all([f.run(), f.run()]);
+    expect(await f.current()).toMatchObject({accountBroadcastSkipped: 1, accountBroadcastFanoutDone: false});
+    expect(await f.deferred()).toHaveLength(1);
+    await CampaignService.cancel(f.projectId, f.campaign.id);
+    await f.run();
+    expect(await f.deferred()).toHaveLength(0);
+    expect(await f.emails()).toHaveLength(0);
+    expect(await f.current()).toMatchObject({status: 'CANCELLED', accountBroadcastReason: 'CAMPAIGN_CANCELLED'});
+  });
+
+  it('rechecks the current segment before materializing a deferred contact', async () => {
+    const f = await seed();
+    const account = await f.addAccount('paused');
+    await prisma.emailAccount.update({where: {id: account.id}, data: {status: 'PAUSED'}});
+    const contact = await f.contact('segment-member');
+    const segment = await prisma.segment.create({data: {projectId: f.projectId, name: 'Fixture segment', type: 'STATIC'}});
+    await prisma.segmentMembership.create({data: {segmentId: segment.id, contactId: contact.id}});
+    await prisma.campaign.update({where: {id: f.campaign.id}, data: {audienceType: 'SEGMENT', segmentId: segment.id}});
+    await f.configure(account.id);
+    await f.send();
+    await f.run();
+    expect(await f.deferred()).toMatchObject([{contactId: contact.id}]);
+    await prisma.segmentMembership.update({where: {contactId_segmentId: {contactId: contact.id, segmentId: segment.id}},
+      data: {exitedAt: new Date()}});
+    await prisma.emailAccount.update({where: {id: account.id}, data: {status: 'ACTIVE'}});
+    await f.retryDue();
+    await f.run();
+    expect(await f.emails()).toHaveLength(0);
+    expect(await f.deferred()).toHaveLength(0);
+    expect(await f.current()).toMatchObject({accountBroadcastSkipped: 1, accountBroadcastFanoutDone: true, totalRecipients: 0});
+  });
+
+  it('resumes an old cursor and completes an old finished fan-out without rescanning', async () => {
+    const f = await seed();
+    const account = await f.addAccount('ready');
+    await f.contact('previous', {id: '01-previous'});
+    await f.contact('remaining', {id: '02-remaining'});
+    await f.configure(account.id);
+    await f.send();
+    await prisma.campaign.update({where: {id: f.campaign.id}, data: {accountBroadcastCursor: '01-previous'}});
+    await f.run();
+    const [row] = await f.emails();
+    expect(row).toMatchObject({contactId: '02-remaining'});
+    await processEmailJob(row!.id);
+    await f.contact('new', {id: '03-new'});
+    await prisma.campaign.update({where: {id: f.campaign.id}, data: {accountBroadcastScanExhausted: false}});
+    await f.run();
+    expect(await f.current()).toMatchObject({status: 'SENT', totalRecipients: 1, sentCount: 1});
+    expect(await f.emails()).toHaveLength(1);
+  });
+
+  it('blocks durable feedback after claim even if the recipient is subscribed', async () => {
+    const f = await seed();
+    const account = await f.addAccount('ready');
+    const contact = await f.contact('feedback');
+    await f.configure(account.id);
+    await f.send();
+    await f.run();
+    const [row] = await f.emails();
+    expect(await EmailService.claimAccountDispatch(f.projectId, row!.id)).toMatchObject({claimed: true});
+    await prisma.email.create({data: {projectId: f.projectId, contactId: contact.id, sourceType: 'TRANSACTIONAL',
+      from: account.from, subject: 'Fixture', body: 'Fixture', complainedAt: new Date()}});
+    expect(await EmailService.eligibleAccountContactIds(prisma, f.projectId, [contact.id])).toEqual(new Set());
+    expect(await EmailAccountService.submitClaimedEmail(f.projectId, row!.id)).toMatchObject({state: 'BLOCKED'});
+    expect(f.sendMail).not.toHaveBeenCalled();
+    expect((await f.emails())[0]).toMatchObject({smtpSubmissionStartedAt: null});
+  });
+
+  it('uses all local accounts on the domain for grouped health and honors exact thresholds', async () => {
+    const f = await seed();
+    const candidate = await f.addAccount('candidate');
+    const outsideRotation = await f.addAccount('outside-rotation');
+    const contact = await f.contact('health');
+    const now = new Date();
+    const cutoff = new Date(+now - 24 * 60 * 60 * 1000);
+    const row = {projectId: f.projectId, contactId: contact.id, sourceType: 'TRANSACTIONAL' as const, from: outsideRotation.from,
+      subject: 'Fixture', body: 'Fixture', emailAccountId: outsideRotation.id, requiresAccountSmtp: true,
+      smtpSubmissionStartedAt: cutoff};
+    const health = () => EmailService.accountSubmissionHealth(prisma, f.projectId, [candidate], now);
+    await prisma.email.createMany({data: [
+      ...Array.from({length: 15}, () => ({...row, smtpOutcome: 'ACCEPTED_BY_SMTP'})),
+      ...['PERMANENT_REJECTION', 'AMBIGUOUS', 'CLOSED_UNKNOWN', 'PERMANENT_REJECTION'].map(smtpOutcome => ({...row, smtpOutcome})),
+      {...row, smtpOutcome: 'PERMANENT_REJECTION', smtpSubmissionStartedAt: new Date(+cutoff - 1)},
+      {...row, smtpOutcome: 'SUBMISSION_STARTED'},
+      {...row, smtpOutcome: 'PERMANENT_REJECTION', requiresAccountSmtp: false},
+    ]});
+    expect(await health()).toEqual(new Set()); // 4/19: minimum not met.
+    await prisma.email.create({data: {...row, smtpOutcome: 'ACCEPTED_BY_SMTP'}});
+    expect(await health()).toEqual(new Set([candidate.id])); // 4/20: cutoff is inclusive.
+    await prisma.email.create({data: {...row, smtpOutcome: 'ACCEPTED_BY_SMTP'}});
+    expect(await health()).toEqual(new Set()); // 4/21: below threshold.
+  });
+
   it('commits one signed shared result before fan-out and recovers both missing queue handoffs', async () => {
     const f = await seed();
     const a = await f.addAccount('jit', 3);
     const agent = await f.agent();
-    await Promise.all(['one', 'two'].map(f.contact));
+    await Promise.all(['one', 'two'].map(name => f.contact(name)));
     await f.configure(a.id, agent.id);
     f.batch.mockRejectedValueOnce(new Error('queue offline'));
     f.enqueue.mockRejectedValue(new Error('queue offline'));
     const invoke = vi.spyOn(AgentService, 'postInvocation').mockResolvedValue('ACCEPTED');
     await f.send();
-    await Promise.all([CampaignService.recoverAccountBroadcasts(), f.run()]);
+    expect((await recoverAccountEmail()).queuedCampaigns).toBe(1);
+    expect(invoke).not.toHaveBeenCalled();
+    await Promise.all([f.run(), f.run()]);
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(await f.emails()).toHaveLength(0);
     const generation = await f.generation();
     const token = invoke.mock.calls[0]![1].token;
     expect(generation.tokenHash).not.toBe(token);
     const api = request(new CallbackApi().application);
+    const copy = {subject: 'Shared {{email}}', body: '<p>{{unsubscribeUrl}}</p>'};
     const payload = {version: 1, success: true, type: 'completed', eventId: randomUUID(), idempotencyKey: generation.invocationKey,
-      data: {subject: 'Shared subject', body: '<p>Shared copy</p><script>bad()</script>', metadata: {campaignId: randomUUID()}}};
+      data: {...copy, body: `${copy.body}<script>bad()</script>`, metadata: {campaignId: randomUUID()}}};
     const callback = (data = payload, valid = true) => {
       const raw = JSON.stringify(data);
       const timestamp = String(Math.floor(Date.now() / 1000));
@@ -163,19 +447,25 @@ describe('opt-in account broadcasts (PostgreSQL)', () => {
     expect(responses.filter(response => response.body.duplicate)).toHaveLength(1);
     expect((await callback({...payload, eventId: randomUUID()})).status).toBe(409);
     expect(await f.emails()).toHaveLength(0);
-    await CampaignService.recoverAccountBroadcasts();
-    expect(await f.emails()).toHaveLength(2);
-    expect(await f.emails()).toEqual(expect.arrayContaining([expect.objectContaining({subject: 'Shared subject', body: '<p>Shared copy</p>'})]));
-    expect((await f.emails()).every(row => row.body === '<p>Shared copy</p>' && row.subject === 'Shared subject')).toBe(true);
+    expect((await recoverAccountEmail()).queuedCampaigns).toBe(1);
+    expect(await f.emails()).toHaveLength(0);
+    await f.run();
+    expect(await f.generation()).toMatchObject(copy);
+    expect(await f.emails()).toMatchObject([copy, copy]);
     f.enqueue.mockResolvedValue();
-    expect(await requeueOverdueScheduledEmails({graceMs: -1000})).toBeGreaterThanOrEqual(2);
+    expect(await requeueOverdueScheduledEmails({scope: 'account', graceMs: -1000})).toBeGreaterThanOrEqual(2);
     for (const row of await f.emails()) {
       await processEmailJob(row.id);
       await processEmailJob(row.id);
     }
     expect(f.sendMail).toHaveBeenCalledTimes(2);
-    expect(f.sendMail.mock.calls[0]?.[0]).toMatchObject({headers: {'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'},
-      html: expect.stringContaining('>Unsubscribe</a>')});
+    for (const [index, row] of (await f.emails()).entries()) {
+      expect(row).toMatchObject(copy);
+      expect(f.sendMail.mock.calls[index]?.[0]).toMatchObject({
+        subject: copy.subject,
+        html: `${copy.body}<p><a href="${DASHBOARD_URI}/unsubscribe/${row.contactId}?e=${row.id}">Unsubscribe</a></p>`,
+      });
+    }
     await f.due();
     await f.run();
     expect(await f.current()).toMatchObject({status: 'SENT', totalRecipients: 2, sentCount: 2, deliveredCount: 0});
@@ -204,9 +494,17 @@ describe('opt-in account broadcasts (PostgreSQL)', () => {
       eventId: randomUUID(), idempotencyKey: key, data: {subject: 'Late', body: '<p>Late</p>'}});
     const [, callbackResult] = await Promise.allSettled([f.run(), late]);
     expect(callbackResult.status).toBe('rejected');
-    expect(await f.generation()).toMatchObject({outcome: 'FALLBACK', reason: 'AGENT_TIMED_OUT'});
+    const snapshot = {subject: f.campaign.subject, body: f.campaign.body};
+    expect(await f.generation()).toMatchObject({outcome: 'FALLBACK', reason: 'AGENT_TIMED_OUT', ...snapshot});
     await f.run();
-    expect(await f.emails()).toMatchObject([{subject: 'Fallback subject', body: '<p>Fallback copy</p>'}]);
+    const [row] = await f.emails();
+    expect(row).toMatchObject(snapshot);
+    await processEmailJob(row!.id);
+    expect(f.sendMail).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      subject: snapshot.subject,
+      html: `${snapshot.body}<p><a href="${DASHBOARD_URI}/unsubscribe/${row!.contactId}?e=${row!.id}">Unsubscribe</a></p>`,
+    }));
+    expect(await f.emails()).toMatchObject([{...snapshot, status: 'SENT'}]);
   });
 
   it('cancels pending generation without allowing late callbacks or fan-out', async () => {
@@ -230,7 +528,7 @@ describe('opt-in account broadcasts (PostgreSQL)', () => {
   it('retains paused work and denies cancellation, changed sender snapshot and suppression at dispatch', async () => {
     const f = await seed();
     const a = await f.addAccount('guarded', 5);
-    const contacts = await Promise.all(['one', 'two', 'three'].map(f.contact));
+    const contacts = await Promise.all(['one', 'two', 'three'].map(name => f.contact(name)));
     await f.configure(a.id);
     await f.send();
     await f.run();

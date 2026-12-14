@@ -8,6 +8,7 @@ import signale from 'signale';
 import {DASHBOARD_URI, LANDING_URI, STRIPE_ENABLED} from '../app/constants.js';
 import {prisma} from '../database/prisma.js';
 import {ConflictError, ErrorCode, HttpException, NotAllowed, NotFound} from '../exceptions/index.js';
+import {accountEmailRecipientFilter} from '../utils/accountEmailRecipientFilter.js';
 import {createTranslatorSync, detectCustomHtmlPatterns, renderTemplate} from '@plunk/shared';
 
 import {BillingLimitService} from './BillingLimitService.js';
@@ -16,6 +17,10 @@ import {WorkflowExecutionService} from './WorkflowExecutionService.js';
 import {withSourceEmail} from './EmailHeaderService.js';
 import {QueueService} from './QueueService.js';
 import {ThrottleService} from './ThrottleService.js';
+
+const SUBMISSION_HEALTH_WINDOW_MS = 24 * 60 * 60 * 1000;
+const SUBMISSION_HEALTH_OUTCOMES = ['ACCEPTED_BY_SMTP', 'PERMANENT_REJECTION', 'AMBIGUOUS', 'CLOSED_UNKNOWN'];
+const isSubmissionUnhealthy = (total: number, rejected: number) => total >= 20 && rejected / total >= 0.2;
 
 interface Attachment {
   filename: string;
@@ -174,23 +179,58 @@ export class EmailService {
   }
   private static async submissionHealth(tx: Prisma.TransactionClient, projectId: string, now: Date, scope: Prisma.EmailWhereInput) {
     const groups = await tx.email.groupBy({by: ['smtpOutcome'], where: {projectId, requiresAccountSmtp: true,
-      smtpSubmissionStartedAt: {gte: new Date(+now - 86400000)},
-      smtpOutcome: {in: ['ACCEPTED_BY_SMTP', 'PERMANENT_REJECTION', 'AMBIGUOUS', 'CLOSED_UNKNOWN']}, ...scope}, _count: {_all: true}});
+      smtpSubmissionStartedAt: {gte: new Date(+now - SUBMISSION_HEALTH_WINDOW_MS)},
+      smtpOutcome: {in: SUBMISSION_HEALTH_OUTCOMES}, ...scope}, _count: {_all: true}});
     const total = groups.reduce((sum, entry) => sum + entry._count._all, 0);
     const rejected = groups.reduce((sum, entry) => sum + (entry.smtpOutcome === 'ACCEPTED_BY_SMTP' ? 0 : entry._count._all), 0);
-    return {total, rejected, unhealthy: total >= 20 && rejected / total >= 0.2};
+    return {total, rejected, unhealthy: isSubmissionUnhealthy(total, rejected)};
   }
 
-  public static async accountSubmissionHealth(tx: Prisma.TransactionClient, projectId: string, accounts: {id: string; domainId: string}[], now: Date) {
-    const domains = new Map<string, boolean>();
-    for (const domainId of new Set(accounts.map(account => account.domainId))) {
-      domains.set(domainId, (await this.submissionHealth(tx, projectId, now, {emailAccount: {projectId, domainId}})).unhealthy);
+  public static async accountSubmissionHealth(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    accounts: {id: string; domainId: string}[],
+    now: Date,
+  ) {
+    if (!accounts.length) return new Set<string>();
+    const domainIds = [...new Set(accounts.map(account => account.domainId))];
+    // Include every local account in those domains, not just the campaign's rotation.
+    const groups = await tx.$queryRaw<{accountId: string; domainId: string; outcome: string; count: bigint}[]>`
+      SELECT a.id AS "accountId", a."domainId", e."smtpOutcome" AS outcome, count(*) AS count
+      FROM email_accounts a JOIN emails e ON e."emailAccountId" = a.id
+      WHERE a."projectId" = ${projectId} AND a."domainId" IN (${Prisma.join(domainIds)})
+        AND e."projectId" = ${projectId} AND e."requiresAccountSmtp"
+        AND e."smtpSubmissionStartedAt" >= ${new Date(+now - SUBMISSION_HEALTH_WINDOW_MS)}
+        AND e."smtpOutcome" IN (${Prisma.join(SUBMISSION_HEALTH_OUTCOMES)})
+      GROUP BY a.id, a."domainId", e."smtpOutcome"
+    `;
+    type Counts = {total: number; rejected: number};
+    const byAccount = new Map<string, Counts>();
+    const byDomain = new Map<string, Counts>();
+    const add = (buckets: Map<string, Counts>, id: string, count: number, rejected: boolean) => {
+      const bucket = buckets.get(id) ?? {total: 0, rejected: 0};
+      bucket.total += count;
+      if (rejected) bucket.rejected += count;
+      buckets.set(id, bucket);
+    };
+    for (const group of groups) {
+      const count = Number(group.count);
+      const rejected = group.outcome !== 'ACCEPTED_BY_SMTP';
+      add(byAccount, group.accountId, count, rejected);
+      add(byDomain, group.domainId, count, rejected);
     }
-    const unhealthy = new Set<string>();
-    for (const {id, domainId} of accounts) {
-      if (domains.get(domainId) || (await this.submissionHealth(tx, projectId, now, {emailAccountId: id})).unhealthy) unhealthy.add(id);
-    }
-    return unhealthy;
+    const unhealthy = (counts: Counts | undefined) => !!counts && isSubmissionUnhealthy(counts.total, counts.rejected);
+    return new Set(accounts.filter(({id, domainId}) => unhealthy(byAccount.get(id)) || unhealthy(byDomain.get(domainId)))
+      .map(({id}) => id));
+  }
+
+  public static async eligibleAccountContactIds(tx: Prisma.TransactionClient, projectId: string, contactIds: string[]) {
+    if (!contactIds.length) return new Set<string>();
+    const contacts = await tx.contact.findMany({
+      where: {...accountEmailRecipientFilter(projectId), id: {in: contactIds}},
+      select: {id: true},
+    });
+    return new Set(contacts.map(({id}) => id));
   }
 
   /** Claim and reserve capacity together; never perform SMTP I/O inside this transaction. */
@@ -200,7 +240,7 @@ export class EmailService {
         where: {id: emailId, projectId},
         include: {
           project: {select: {disabled: true}},
-          contact: {select: {projectId: true, subscribed: true, userId: true}},
+          contact: {select: {userId: true}},
           emailAccount: {include: {domain: true}},
           campaign: {select: {status: true, projectId: true, accountBroadcastPausedAt: true}},
           workflowExecution: {include: {workflow: {select: {projectId: true, enabled: true}}}},
@@ -213,10 +253,7 @@ export class EmailService {
       if (email.scheduledFor && email.scheduledFor > new Date()) return {claimed: false as const, reason: 'DISPATCH_NOT_DUE'};
       const account = email.emailAccount;
       if (email.project.disabled) return {claimed: false as const, reason: 'PROJECT_DISABLED'};
-      if (email.contact.projectId !== projectId || !email.contact.subscribed || await tx.email.findFirst({
-        where: {projectId, contactId: email.contactId, OR: [{bouncedAt: {not: null}}, {complainedAt: {not: null}}]},
-        select: {id: true},
-      })) {
+      if (!(await this.eligibleAccountContactIds(tx, projectId, [email.contactId])).has(email.contactId)) {
         return {claimed: false as const, reason: 'RECIPIENT_INELIGIBLE'};
       }
       if (email.sourceType === EmailSourceType.CAMPAIGN && !account) return {claimed: false as const, reason: 'CAMPAIGN_SENDER_REMOVED'};

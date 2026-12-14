@@ -303,6 +303,20 @@ export const scheduledEmailSweepQueue = new Queue<ScheduledEmailSweepJobData>('s
   },
 });
 
+export const ACCOUNT_EMAIL_RECOVERY_INTERVAL_MS = 5 * 60 * 1000;
+export const accountEmailRecoveryQueue = new Queue<Record<string, never>>('account-email-recovery', {
+  connection: redisConnection,
+  defaultJobOptions: scheduledEmailSweepQueue.opts.defaultJobOptions,
+});
+
+export async function registerAccountEmailRecovery() {
+  return accountEmailRecoveryQueue.upsertJobScheduler(
+    'account-email-recovery-repeatable',
+    {every: ACCOUNT_EMAIL_RECOVERY_INTERVAL_MS},
+    {name: 'recover-account-email', data: {}},
+  );
+}
+
 /**
  * Measures coverage and type of a project's custom contact fields. One job per project at a
  * time: the job id is the project, so writes that discover new keys while a scan is queued
@@ -902,6 +916,7 @@ export class QueueService {
       cardVerificationSweepQueue.close(),
       snoozeSweepQueue.close(),
       scheduledEmailSweepQueue.close(),
+      accountEmailRecoveryQueue.close(),
       contactFieldsQueue.close(),
       emailQueue.close(),
       campaignQueue.close(),

@@ -6,9 +6,10 @@ import {ImapFlow} from 'imapflow';
 import nodemailer from 'nodemailer';
 
 import {DASHBOARD_URI, EMAIL_ACCOUNT_ENCRYPTION_KEY} from '../app/constants.js';
-import {buildEmailHeaders, withSourceEmail} from './EmailHeaderService.js';
 import {prisma} from '../database/prisma.js';
 import {NotAllowed, NotFound} from '../exceptions/index.js';
+import {accountEmailRecipientFilter} from '../utils/accountEmailRecipientFilter.js';
+import {composeSmtpMarketing} from '../utils/emailContent.js';
 
 const key = () => {
   const value = EMAIL_ACCOUNT_ENCRYPTION_KEY;
@@ -69,7 +70,55 @@ const safe = <T extends {
   };
 };
 
+const SAMPLE_LIMIT = 100;
+const RECENT_MS = 60 * 60 * 1000;
+const ageSeconds = (now: number, date?: Date | null) => date == null ? null : Math.max(0, Math.floor((now - date.getTime()) / 1000));
+
 export class EmailAccountService {
+  /** Project-admin snapshot. Never query message content or return free-form stored values. */
+  static async getMailboxDiagnostics(projectId: string, accountId: string) {
+  const now = Date.now();
+  const cutoff = new Date(now - RECENT_MS);
+  return prisma.$transaction(async tx => {
+    // Fixed query/result budgets, even on accounts with a large receipt history.
+    await tx.$executeRaw`SET LOCAL statement_timeout = '1500ms'`;
+    const account = await tx.emailAccount.findFirst({where: {id: accountId, projectId}, select: {
+      status: true, inboundEnabled: true, imapVerifiedAt: true, smtpVerifiedAt: true, smtpAuthorizedAt: true,
+      imapConfig: true, project: {select: {disabled: true}}, domain: {select: {accountSmtpPausedAt: true}},
+    }});
+    if (!account) throw new NotFound('Email account');
+    const config = EmailAccountSchemas.update.safeParse({imap: account.imapConfig});
+    const folders = [...new Set(config.success ? config.data.imap?.folders ?? [] : [])];
+    const states = await tx.emailAccountSyncState.findMany({where: {emailAccountId: accountId, folder: {in: folders}},
+      take: folders.length, select: {folder: true, lastSuccessfulScanAt: true, leaseExpiresAt: true}});
+
+    const pending = await tx.inboundMessageReceipt.findMany({where: {emailAccountId: accountId, status: {in: ['DISCOVERED', 'PROCESSING']}},
+      orderBy: [{createdAt: 'asc'}, {id: 'asc'}], take: SAMPLE_LIMIT + 1, select: {createdAt: true}});
+    const quarantined = await tx.inboundMessageReceipt.findMany({where: {emailAccountId: accountId, status: 'QUARANTINED', updatedAt: {gte: cutoff}},
+      take: SAMPLE_LIMIT + 1, select: {id: true}});
+    const held = await tx.email.findMany({where: {projectId, emailAccountId: accountId, requiresAccountSmtp: true,
+      status: 'SENDING', sentAt: null, smtpOutcome: 'AMBIGUOUS'},
+      orderBy: [{updatedAt: 'asc'}, {id: 'asc'}], take: SAMPLE_LIMIT + 1, select: {updatedAt: true}});
+    const count = (rows: unknown[]) => ({count: Math.min(rows.length, SAMPLE_LIMIT), truncated: rows.length > SAMPLE_LIMIT});
+    return {
+      observedAt: new Date(now).toISOString(),
+      sampleLimit: SAMPLE_LIMIT,
+      flags: {imapJobs: process.env.EMAIL_ACCOUNT_IMAP_JOBS_ENABLED === 'true'},
+      account: {status: account.status, projectDisabled: account.project.disabled, inboundEnabled: account.inboundEnabled,
+        imapConfigured: folders.length > 0, imapVerified: !!account.imapVerifiedAt, smtpVerified: !!account.smtpVerifiedAt,
+        smtpAuthorized: !!account.smtpAuthorizedAt, smtpDomainPaused: !!account.domain?.accountSmtpPausedAt},
+      folders: folders.map((folder, index) => {
+        const state = states.find(row => row.folder === folder);
+        return {slot: index + 1, lastScanAgeSeconds: ageSeconds(now, state?.lastSuccessfulScanAt),
+          leaseActive: Boolean(state?.leaseExpiresAt && state.leaseExpiresAt.getTime() > now)};
+      }),
+      pendingReceipts: {...count(pending), oldestAgeSeconds: ageSeconds(now, pending[0]?.createdAt)},
+      recentQuarantinedReceipts: {...count(quarantined), windowSeconds: RECENT_MS / 1000},
+      ambiguousSubmissions: {...count(held), oldestHeldAgeSeconds: ageSeconds(now, held[0]?.updatedAt)},
+    };
+  }, {maxWait: 1000, timeout: 4000});
+  }
+
   static async list(projectId: string) {
     const rows = await prisma.emailAccount.findMany({where: {projectId}, orderBy: {createdAt: 'desc'}});
     return rows.map(safe);
@@ -328,8 +377,7 @@ export class EmailAccountService {
   static async submitClaimedEmail(projectId: string, emailId: string) {
     const eligible: Prisma.EmailWhereInput = {id: emailId, projectId, status: 'SENDING', sentAt: null,
         requiresAccountSmtp: true, smtpSubmissionStartedAt: null, rfcMessageId: {not: null},
-        project: {disabled: false}, contact: {projectId, subscribed: true,
-          emails: {none: {projectId, OR: [{complainedAt: {not: null}}, {bouncedAt: {not: null}}]}}},
+        project: {disabled: false}, contact: accountEmailRecipientFilter(projectId),
         emailAccount: {projectId, status: 'ACTIVE', smtpVerifiedAt: {not: null}, smtpAuthorizedAt: {not: null},
           domain: {projectId, verified: true, accountSmtpPausedAt: null},
           user: {memberships: {some: {projectId}}},
@@ -373,6 +421,10 @@ export class EmailAccountService {
       orderBy: [{sentAt: 'desc'}, {id: 'desc'}], select: {rfcMessageId: true},
     }) : null;
     const parent = prior?.rfcMessageId && /^<[^<>\s@]+@[^<>\s@]+>$/.test(prior.rfcMessageId) ? prior.rfcMessageId : undefined;
+    // Prepare transport-only decorations before the fence, which compares the original snapshot.
+    const content = email.campaignId
+      ? composeSmtpMarketing(email.body, DASHBOARD_URI, email.contactId, emailId)
+      : {html: email.body};
     const secure = config.security === 'TLS';
     const client = nodemailer.createTransport({
       host, port: config.port, secure, requireTLS: !secure,
@@ -429,10 +481,7 @@ export class EmailAccountService {
         envelope: {from: account.from, to: [email.contact.email]},
         from: {name: email.fromName ?? '', address: account.from}, to: {name: '', address: email.contact.email},
         replyTo: account.replyTo ?? undefined, messageId: email.rfcMessageId, subject: email.subject,
-        // The committed campaign copy is immutable; the transport adds only the per-message opt-out footer.
-        html: email.campaignId ? `${email.body}<p><a href="${withSourceEmail(`${DASHBOARD_URI}/unsubscribe/${email.contactId}`, emailId)}">Unsubscribe</a></p>` : email.body,
-        ...(email.campaignId ? {headers: buildEmailHeaders({emailClass: 'marketing', isCampaign: true,
-          unsubscribeId: email.contactId, sourceEmailId: emailId})} : {}),
+        ...content,
         ...(parent ? {inReplyTo: parent, references: [parent]} : {}),
       });
       if (result.accepted.length !== 1) return {state: 'AMBIGUOUS' as const};

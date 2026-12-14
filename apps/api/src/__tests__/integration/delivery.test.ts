@@ -1,9 +1,10 @@
-import {EmailStatus, EmailSourceType, TemplateType} from '@plunk/db';
+import {EmailStatus, EmailSourceType, TemplateType, TrackingMode} from '@plunk/db';
 import type {SendEmailResult} from '@plunk/types';
 import type {NextFunction, Request, Response} from 'express';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {factories, getPrismaClient} from '../../../../../test/helpers';
+import {DASHBOARD_URI} from '../../app/constants.js';
 import {Actions} from '../../controllers/Actions.js';
 import {ErrorCode, HttpException} from '../../exceptions/index.js';
 import {processEmailJob} from '../../jobs/email-processor.js';
@@ -64,6 +65,26 @@ describe('Transactional delivery', () => {
     templateId = template.id;
   });
 
+  it('retains outbound SMTP intent after account deletion and refuses SES fallback', async () => {
+    const {user} = await factories.createUserWithProject();
+    const domain = await factories.createDomain({projectId, domain: `deleted-account-${projectId.slice(0, 8)}.test`});
+    const account = await prisma.emailAccount.create({data: {
+      projectId, userId: user.id, domainId: domain.id, from: `mail@${domain.domain}`, status: 'ACTIVE',
+    }});
+    const contact = await factories.createContact({projectId, email: 'lead@example.com'});
+    const email = await prisma.email.create({data: {projectId, contactId: contact.id, emailAccountId: account.id,
+      from: account.from, subject: 'Pending touch', body: '<p>Test</p>', sourceType: 'WORKFLOW'}});
+    await prisma.emailAccount.delete({where: {id: account.id}});
+    await prisma.email.update({where: {id: email.id}, data: {requiresAccountSmtp: false}});
+    expect(await prisma.email.findUniqueOrThrow({where: {id: email.id}})).toMatchObject({
+      emailAccountId: null, requiresAccountSmtp: true, rfcMessageId: null,
+    });
+    await processEmailJob(email.id);
+    expect(await prisma.email.findUniqueOrThrow({where: {id: email.id}})).toMatchObject({
+      status: 'FAILED', error: 'EMAIL_ACCOUNT_INELIGIBLE', smtpSubmissionStartedAt: null, sentAt: null,
+    });
+  });
+
   it.each([EmailSourceType.WORKFLOW, EmailSourceType.CAMPAIGN])('keeps legacy %s on SES without falling back for invalid account intent', async sourceType => {
     const contact = await factories.createContact({projectId, email: 'legacy@recipient.fixture.test', subscribed: true});
     const campaign = sourceType === EmailSourceType.CAMPAIGN ? await prisma.campaign.create({data: {
@@ -78,6 +99,39 @@ describe('Transactional delivery', () => {
     await processEmailJob(legacy.id);
     expect(sendRawEmail).toHaveBeenCalledOnce();
     expect(await prisma.email.findUniqueOrThrow({where: {id: legacy.id}})).toMatchObject({status: 'SENT', emailAccountId: null});
+  });
+
+  it('preserves legacy SES preference rendering, compiler output, tracking and custom headers', async () => {
+    const project = await prisma.project.update({where: {id: projectId}, data: {tracking: TrackingMode.ENABLED}});
+    const contact = await factories.createContact({projectId, email: 'preferences@recipient.fixture.test', subscribed: true});
+    const body = '<p>{{unsubscribeUrl}} | {{subscribeUrl}} | {{manageUrl}}</p>';
+    const campaign = await prisma.campaign.create({data: {
+      projectId, name: 'Legacy preferences', from, subject: 'Legacy', body, type: 'MARKETING', status: 'SENDING', totalRecipients: 1,
+    }});
+    const row = await prisma.email.create({data: {
+      projectId, contactId: contact.id, campaignId: campaign.id, from, sourceType: 'CAMPAIGN',
+      subject: 'Legacy {{email}}', body, headers: {'List-Unsubscribe': '<https://sender.fixture.test/opt-out>'},
+    }});
+    const [leave, join, manage] = ['unsubscribe', 'subscribe', 'manage'].map(
+      route => `${DASHBOARD_URI}/${route}/${contact.id}?e=${row.id}`,
+    );
+    const expectedHtml = EmailService.compile({
+      project, contact, sourceEmailId: row.id, content: `<p>${leave} | ${join} | ${manage}</p>`, includeUnsubscribe: true,
+    });
+
+    await processEmailJob(row.id);
+    expect(sendRawEmail).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      content: {subject: `Legacy ${contact.email}`, html: expectedHtml},
+      headers: {
+        // An override URL does not inherit Plunk's default one-click POST header.
+        'List-Unsubscribe': '<https://sender.fixture.test/opt-out>',
+        Precedence: 'bulk',
+        'Auto-Submitted': 'auto-generated',
+        'X-Auto-Response-Suppress': 'All',
+      },
+      tracking: true,
+    }));
+    expect(await prisma.email.findUniqueOrThrow({where: {id: row.id}})).toMatchObject({body, status: 'SENT'});
   });
 
   describe('throttle', () => {

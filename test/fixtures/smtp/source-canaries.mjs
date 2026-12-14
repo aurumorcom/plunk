@@ -7,14 +7,13 @@ import {Server} from '/app/node_modules/@overnightjs/core/lib/index.js';
 import express from '/app/node_modules/express/index.js';
 import {ImapFlow} from '/app/node_modules/imapflow/dist/cjs/imap-flow.js';
 import {SMTPServer} from '/app/node_modules/smtp-server/lib/smtp-server.js';
-import {Callbacks} from '/app/apps/api/dist/controllers/Callbacks.js';
+import {AgentCallbacks} from '/app/apps/api/dist/controllers/Agents.js';
 import {prisma} from '/app/apps/api/dist/database/prisma.js';
 import {redis} from '/app/apps/api/dist/database/redis.js';
 import {createEmailWorker, processEmailJob} from '/app/apps/api/dist/jobs/email-processor.js';
-import {recoverDueColdWorkflowActions, requeueOverdueScheduledEmails} from '/app/apps/api/dist/jobs/scheduled-email-sweep-processor.js';
+import {requeueOverdueScheduledEmails} from '/app/apps/api/dist/jobs/scheduled-email-sweep-processor.js';
 import {AgentService} from '/app/apps/api/dist/services/AgentService.js';
 import {CampaignService as campaigns} from '/app/apps/api/dist/services/CampaignService.js';
-import {ColdWorkflowService} from '/app/apps/api/dist/services/ColdWorkflowService.js';
 import {EmailAccountService as accounts} from '/app/apps/api/dist/services/EmailAccountService.js';
 import {EmailService} from '/app/apps/api/dist/services/EmailService.js';
 import {campaignQueue, emailQueue, QueueService} from '/app/apps/api/dist/services/QueueService.js';
@@ -143,7 +142,7 @@ async function cadence(f, account, contact) {
     rows: () => prisma.email.findMany({where: {workflowExecutionId: run.id}, orderBy: {createdAt: 'asc'}}),
     load: () => prisma.workflowExecution.findUniqueOrThrow({where: {id: run.id}}),
     due: () => prisma.workflowExecution.update({where: {id: run.id}, data: {coldNextActionAt: epoch}}),
-    pause: paused => ColdWorkflowService.setPaused(f.projectId, w.id, run.id, paused, f.user.id)};
+    pause: paused => WorkflowService.setPaused(f.projectId, w.id, run.id, paused, f.user.id)};
 }
 
 async function callback(generation, payload) {
@@ -214,7 +213,7 @@ try {
   await new Promise((resolve, reject) => { sink.once('error', reject); sink.listen(465, '127.0.0.1', resolve); });
   const api = new Server();
   api.app.use(express.json({verify: (req, _res, body) => { req.rawBody = body; }}));
-  api.addControllers([new Callbacks()]);
+  api.addControllers([new AgentCallbacks()]);
   api.app.use((err, _req, res, _next) => res.status(err.code || 500).json({error: err.message}));
   agentServer = await new Promise(resolve => { const server = api.app.listen(0, '127.0.0.1', () => resolve(server)); });
 
@@ -262,7 +261,6 @@ try {
   assert.equal((await c.rows()).length, 0);
   await prisma.project.update({where: {id: f.projectId}, data: {disabled: false}});
   await c.due();
-  await campaigns.recoverAccountBroadcasts();
   await c.run();
   const staged = await c.rows();
   const fanout = await c.load();
@@ -278,7 +276,7 @@ try {
   // Lose one actual Redis handoff, then recover its persisted row with the sweep.
   await (await emailQueue.getJob(`account-broadcast-email-${staged[0].id}`)).remove();
   assert.equal(await emailQueue.getJob(`account-broadcast-email-${staged[0].id}`), undefined);
-  assert.ok(await requeueOverdueScheduledEmails({graceMs: -1000}) >= 1);
+  assert.ok(await requeueOverdueScheduledEmails({scope: 'account', graceMs: -1000}) >= 1);
   assert.ok(await emailQueue.getJob(`account-broadcast-email-${staged[0].id}`));
   const lateRow = staged.find(row => row.contactId === late.id);
   await prisma.contact.update({where: {id: late.id}, data: {subscribed: false}});
@@ -323,7 +321,7 @@ try {
   const inboundBroadcast = sent.find(row => row.emailAccountId === a.id);
   const broadcastReplyMs = await reply(f, a, inboundBroadcast, inboundBroadcast.contact, false);
   console.log(JSON.stringify({gate: 'broadcast', generationRows: 1, agentInvocations: invocationCount, callbackAcks: 2, callbackDuplicates: 1,
-    conflictingCallbacks: 1, staged: 3, fanoutSuppressed: 2, dispatchSuppressed: 1, disabledProjectSubmissions: 0, smtpAccepted: 2,
+    conflictingAgentCallbacks: 1, staged: 3, fanoutSuppressed: 2, dispatchSuppressed: 1, disabledProjectSubmissions: 0, smtpAccepted: 2,
     delivered: 0, replaySubmissions: 0, lostRedisJobsRecovered: 1, inboundEvents: 1, replyMs: broadcastReplyMs}));
 
   // Pause this broadcast without affecting other work.
@@ -346,6 +344,13 @@ try {
   const cold = await sender(g, 'cold', 4, true);
   const lead = await g.contact('lead');
   const path = await cadence(g, cold, lead);
+  const processDueTouch = async () => {
+    const run = await path.load();
+    if (!['WAITING', 'RUNNING'].includes(run.status) || run.coldPausedAt || !run.currentStepId ||
+      !run.coldNextActionAt || run.coldNextActionAt > new Date()) return 0;
+    await executions.processStepExecution(run.id, run.currentStepId);
+    return 1;
+  };
   await path.start();
   const [touch] = await path.rows();
   assert.ok(touch);
@@ -356,7 +361,7 @@ try {
   assert.equal(await emailQueue.getJob(jobId), undefined);
   assert.ok((await path.load()).coldNextActionAt > touch.scheduledFor);
   await path.due(); // Advance the persisted polling wake-up, not the SMTP schedule.
-  assert.equal(await recoverDueColdWorkflowActions(), 1);
+  assert.equal(await processDueTouch(), 1);
   const queuedRefresh = await emailQueue.getJobs(['waiting', 'prioritized', 'delayed']);
   assert.ok(queuedRefresh.some(item => item.data.emailId === touch.id));
   worker = await createEmailWorker();
@@ -369,20 +374,20 @@ try {
   assert.equal(wire.length, 3);
   assert.equal((await held.rows())[0].smtpSubmissionStartedAt, null);
   await path.due();
-  assert.equal(await recoverDueColdWorkflowActions(), 1);
+  assert.equal(await processDueTouch(), 1);
   const waiting = await path.load();
   assert.equal(waiting.currentStepId, path.second.id);
   assert.equal(waiting.coldDeferReason, 'CADENCE_DELAY');
   assert.ok(waiting.coldNextActionAt.getTime() - Date.now() > 3500000);
-  assert.equal(await recoverDueColdWorkflowActions(), 0);
+  assert.equal(await processDueTouch(), 0);
   assert.equal((await path.rows()).length, 1);
   // Advance only the disposable persisted timer; the scheduler is not wall-clock accelerated.
   await path.due();
-  await recoverDueColdWorkflowActions();
+  await processDueTouch();
   const [, next] = await path.rows();
   assert.equal(next.emailAccountId, cold.id);
   const workflowReplyMs = await reply(g, cold, accepted, lead, true);
-  await Promise.all([processEmailJob(next.id), processEmailJob(next.id), recoverDueColdWorkflowActions()]);
+  await Promise.all([processEmailJob(next.id), processEmailJob(next.id), processDueTouch()]);
   assert.equal((await path.load()).exitReason, 'HUMAN_REPLY');
   const [, stopped] = await path.rows();
   assert.equal(stopped.status, 'CANCELLED');

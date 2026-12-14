@@ -5,7 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {ImapFlow} from '/app/node_modules/imapflow/dist/cjs/imap-flow.js';
 import {prisma} from '/app/apps/api/dist/database/prisma.js';
 import {EmailAccountService as accounts} from '/app/apps/api/dist/services/EmailAccountService.js';
-import {observeAndReconcile} from '/app/apps/api/dist/jobs/imap-listener.js';
+import {observeAndReconcile} from '/app/apps/api/dist/jobs/imap-connector.js';
 import {createImapReconcileWorker, enqueueImapFolder} from '/app/apps/api/dist/jobs/imap-reconcile-processor.js';
 import {createInboundEmailWorker} from '/app/apps/api/dist/jobs/inbound-email-processor.js';
 import {imapReconcileQueue, QueueService} from '/app/apps/api/dist/services/QueueService.js';

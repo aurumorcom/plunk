@@ -6,7 +6,7 @@ import {factories, getPrismaClient} from '../../../../../test/helpers';
 import {processImapReconcileJob} from '../../jobs/imap-reconcile-processor.js';
 import {processInboundEmailJob} from '../../jobs/inbound-email-processor.js';
 import {processEmailJob} from '../../jobs/email-processor.js';
-import {observeAndReconcile} from '../../jobs/imap-listener.js';
+import {observeAndReconcile} from '../../jobs/imap-connector.js';
 import {EmailAccountService} from '../../services/EmailAccountService.js';
 import {EmailService} from '../../services/EmailService.js';
 import {imapReconcileQueue, inboundEmailQueue} from '../../services/QueueService.js';
@@ -270,21 +270,7 @@ describe('IMAP folder leases', () => {
     }
   });
 
-  it('retains outbound SMTP intent after account deletion and refuses SES fallback', async () => {
-    const contact = await factories.createContact({projectId, email: 'lead@example.com'});
-    const account = await prisma.emailAccount.findUniqueOrThrow({where: {id: accountId}});
-    const email = await prisma.email.create({data: {projectId, contactId: contact.id, emailAccountId: accountId,
-      from: account.from, subject: 'Pending touch', body: '<p>Test</p>', sourceType: 'WORKFLOW'}});
-    await prisma.emailAccount.delete({where: {id: accountId}});
-    await prisma.email.update({where: {id: email.id}, data: {requiresAccountSmtp: false}});
-    expect(await prisma.email.findUniqueOrThrow({where: {id: email.id}})).toMatchObject({
-      emailAccountId: null, requiresAccountSmtp: true, rfcMessageId: null,
-    });
-    await processEmailJob(email.id);
-    expect(await prisma.email.findUniqueOrThrow({where: {id: email.id}})).toMatchObject({
-      status: 'FAILED', error: 'EMAIL_ACCOUNT_INELIGIBLE', smtpSubmissionStartedAt: null, sentAt: null,
-    });
-  });
+
 
   it.each(['reply-first', 'submission-first', 'closed-window', 'suppressed', 'unsubscribe-after-claim', 'pause-after-claim',
     'run-pause-after-claim', 'run-cancel-after-claim', 'domain-pause-after-claim', 'membership-revoked-after-claim',

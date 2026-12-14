@@ -8,6 +8,6 @@ const listen = Server.prototype.listen;
 Server.prototype.listen = function (requestedPort, ...args) {
   return listen.call(this, requestedPort === 8091 ? port : requestedPort, ...args);
 };
-const entry = '/app/apps/api/dist/jobs/imap-listener.js';
+const entry = '/app/apps/api/dist/jobs/imap-connector.js';
 process.argv[1] = entry;
 await import(entry);

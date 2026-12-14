@@ -89,20 +89,20 @@ export function senderOneClickUrl(html: string): string | undefined {
  * contact before recording it, and the contact id in the path still governs the
  * change — so a stripped or rewritten value costs attribution and nothing else.
  *
- * Only callers that hold a persisted email row can supply an id. Links rendered
- * before the email exists (campaign and workflow bodies, `POST /send`) pass
- * nothing and stay unattributed.
+ * Callers can supply the ID of a persisted email or one preallocated for the
+ * row being rendered. Links rendered without a source ID stay unattributed.
  */
 export function withSourceEmail(url: string, sourceEmailId?: string): string {
   if (!sourceEmailId) {
     return url;
   }
 
-  // Every caller today passes a query-less URL, but appending a bare `?` to one that already
-  // carries a query would silently produce `...?utm=x?e=y` -- a parameter no endpoint reads.
-  const separator = url.includes('?') ? '&' : '?';
+  const fragmentStart = url.indexOf('#');
+  const base = fragmentStart === -1 ? url : url.slice(0, fragmentStart);
+  const fragment = fragmentStart === -1 ? '' : url.slice(fragmentStart);
+  const separator = base.includes('?') ? '&' : '?';
 
-  return `${url}${separator}e=${encodeURIComponent(sourceEmailId)}`;
+  return `${base}${separator}e=${encodeURIComponent(sourceEmailId)}${fragment}`;
 }
 
 export interface BuildEmailHeadersParams {

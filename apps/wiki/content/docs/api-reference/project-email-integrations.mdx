@@ -50,7 +50,7 @@ The Agent trigger should acknowledge promptly with HTTP `200` or `202` and dedup
 
 ## Account-backed workflow sends
 
-A cold `SEND_EMAIL` step uses version 1 configuration with exactly one content source (`TEMPLATE` or `AGENT`), a fixed sender or eligible project-account rotation, and contact-local schedule settings (timezone source/fallback, weekdays, local window and spacing). Validation runs both when saved and at execution. CRM ownership is `Contact.user`; sender affinity is sticky to the workflow execution. A correlated human reply stops only that run. Unsubscribe, permanent bounce, complaint and applicable manual suppression block eligible future sends. Legacy steps without cold configuration keep their existing behavior.
+A cold `SEND_EMAIL` step uses version 1 configuration with exactly one content source (`TEMPLATE` or `AGENT`), a fixed sender or eligible project-account rotation, and contact-local schedule settings (timezone source/fallback, weekdays, local window and spacing). Validation runs both when saved and at execution. CRM ownership is `Contact.user`; sender affinity is sticky to the workflow execution. A correlated human reply stops only that run. An operator unsubscribe (subscription set to false with no snooze date), permanent bounce, or complaint blocks eligible future sends. Manual unsubscribe is contact subscription state, not a new durable feedback classification. A temporary snooze is also unsubscribed while active, but is automatically cleared by the separate snooze-expiry sweep; this does not override durable bounce/complaint feedback markers. Transient SES feedback does not create a durable account-backed suppression marker. Legacy steps without cold configuration keep their existing behavior.
 
 Configuring a cold step does not enroll contacts or start an execution. Use the workflow's existing trigger/enrollment path explicitly. Run controls:
 
@@ -62,7 +62,7 @@ Configuring a cold step does not enroll contacts or start an execution. Use the 
 
 ## Account-backed campaign broadcasts
 
-Campaigns remain one-time broadcasts. Opt-in requires configuring the account-broadcast policy on a marketing campaign; it does not send or schedule the campaign. Use the existing `POST /campaigns/:id/send` action to send or schedule after reviewing preflight. Sender identity is recorded on each existing recipient `Email`; there is no campaign-recipient ledger. Campaign replies add activity and do not stop workflow executions.
+Campaigns remain one-time broadcasts. Opt-in requires configuring the account-broadcast policy on a marketing campaign; it does not send or schedule the campaign. Use the existing `POST /campaigns/:id/send` action to send or schedule after reviewing preflight. Campaign replies add activity and do not stop workflow executions.
 
 | Method and route                                         | Effect                                                                                                                                                                                                                                                         |
 | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -75,13 +75,17 @@ Campaigns remain one-time broadcasts. Opt-in requires configuring the account-br
 
 Agent generation commits one validated subject/body before fan-out. `PAUSE` fallback keeps fan-out paused after generation failure; `STATIC` validates and uses the campaign's configured copy. Non-opt-in campaigns retain SES behavior.
 
+Account-backed campaign sending can continue for eligible recipients when another recipient is temporarily blocked. A blocked recipient keeps its existing owner/sender affinity and may remain pending until the blocker clears or an operator pauses or cancels the campaign; it is not automatically reassigned or expired. Current audience membership, eligibility and sender readiness are checked again before sending resumes for that recipient. The existing API routes and response contract are unchanged.
+
+New static account-backed Email rows support attributed preference links when templates use the supported preference variables. Links on existing snapshots are not rewritten, and literal template URLs cannot be retroactively attributed. Unsubscribes from static/new rows are attributable only when the link carries the source Email identifier; dashboard/operator changes, imports, API contact updates and old/unattributed links have no campaign attribution. Manual unsubscribe/snooze is distinct from durable bounce or complaint feedback. A separate recurring snooze sweep expires snoozes; this is not an expiry policy for deferred campaign recipients.
+
 ## Dispatch, acceptance and delivery
 
 Immediately before submission, Plunk rechecks project/source state, explicit sender attestation and probe readiness, verified and unpaused domain, current Membership, suppression, sticky workflow sender, send window, immutable message snapshot and account capacity. Temporary definite SMTP rejection follows a bounded retry policy. Ambiguous acceptance is held for operator review and is never blindly resent. SMTP acceptance/provider queue ID means the provider accepted the submission; it is not proof of downstream delivery. SMTP/IMAP accounts do not receive SES feedback events unless a provider-specific feedback source is configured. Account-backed sends never fall back to SES; legacy paths remain on SES.
 
 ## Self-hosted upgrade and staged work
 
-The former deployment-wide account SMTP, workflow and campaign dispatch flag values are ignored, including `false`. They are not authorization, pause, rollback or containment controls. Before upgrading an installation that used them, follow the [account-backed email cutover runbook](/self-hosting/email-setup#upgrading-account-backed-email) and its read-only inventory procedure. Inventory and durably pause or cancel staged runs, broadcasts, queued work and uncertain submissions before starting the new version. Do not assume upgrade protection automatically holds this work; do not reset submission markers, replay ambiguous work or bulk re-enqueue. Resume only individually reviewed and approved scopes after held-work verification.
+Former deployment-wide account SMTP, workflow and campaign dispatch flags are ignored, including `false`; they are not authorization, pause or rollback controls. Before upgrading an installation that used them, follow the self-contained [upgrade procedure](/self-hosting/email-setup#upgrading-account-backed-email). It covers quiescing old processes, holding work through supported scoped controls, migration and worker ordering, and verifying held work before resuming. Never blindly retry an SMTP submission with an ambiguous outcome; provider acceptance may have occurred without a definitive response.
 
 ## Related references
 

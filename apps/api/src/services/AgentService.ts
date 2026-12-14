@@ -4,7 +4,6 @@ import {createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, r
 import sanitizeHtml from 'sanitize-html';
 
 import {AGENTS_ENABLED, API_URI, JWT_SECRET} from '../app/constants.js';
-import {WorkflowExecutionService} from './WorkflowExecutionService.js';
 import {prisma} from '../database/prisma.js';
 import {HttpException, NotAllowed, NotFound} from '../exceptions/index.js';
 
@@ -127,6 +126,8 @@ export class AgentService {
       return 'REJECTED';
     }
     try {
+      // The runtime calls this service; load it only for dispatch.
+      const {WorkflowExecutionService} = await import('./WorkflowExecutionService.js');
       const response = await WorkflowExecutionService.safeExternalFetch(agent.url, {method: 'POST',
         headers: {...headers, 'content-type': 'application/json', 'idempotency-key': input.idempotencyKey},
         body: JSON.stringify(payload), signal: AbortSignal.timeout(input.timeoutMs)});
@@ -180,8 +181,8 @@ export class AgentService {
     }
     if (!execution) throw new NotFound('Callback token');
     if (execution.agentDefinitionId) {
-      const {ColdWorkflowService} = await import('./ColdWorkflowService.js');
-      return ColdWorkflowService.acceptAgentCallback(execution, hash, payload, content);
+      const {WorkflowExecutionService} = await import('./WorkflowExecutionService.js');
+      return WorkflowExecutionService.acceptAgentCallback(execution, hash, payload, content);
     }
 
     // Keep already-issued legacy callbacks on their original lifecycle.

@@ -318,6 +318,7 @@ model Contact {
   events             Event[]
   segmentMemberships SegmentMembership[]
   throttleClaims     ThrottleClaim[]
+  deferredBroadcastRecipients CampaignDeferredRecipient[]
 
   // Timestamps
   createdAt DateTime @default(now())
@@ -484,9 +485,11 @@ model Campaign {
   accountBroadcastReason String?
   accountBroadcastNextAt DateTime?
   accountBroadcastCursor String?
+  accountBroadcastScanExhausted Boolean @default(false)
   accountBroadcastFanoutDone Boolean @default(false)
   accountBroadcastSkipped Int @default(0)
   generation CampaignGeneration?
+  deferredRecipients CampaignDeferredRecipient[]
 
   // Scheduling
   scheduledFor DateTime?
@@ -533,6 +536,20 @@ model Campaign {
   @@index([audienceCondition(ops: JsonbOps)], type: Gin) // GIN index for campaign audience condition queries
   @@index([accountBroadcastNextAt])
   @@map("campaigns")
+}
+
+model CampaignDeferredRecipient {
+  campaignId String
+  contactId  String
+  retryAt    DateTime
+  reason     String
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact    Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@id([campaignId, contactId])
+  @@index([campaignId, retryAt, contactId])
+  @@index([contactId])
+  @@map("campaign_deferred_recipients")
 }
 
 model CampaignGeneration {
