@@ -46,8 +46,7 @@ import {Mfa} from './controllers/Mfa.js';
 import {Users} from './controllers/Users.js';
 import {Webhooks} from './controllers/Webhooks.js';
 import {EmailAccounts} from './controllers/EmailAccounts.js';
-import {Agents} from './controllers/Agents.js';
-import {Callbacks} from './controllers/Callbacks.js';
+import {AgentCallbacks, Agents} from './controllers/Agents.js';
 import {Workflows} from './controllers/Workflows.js';
 import {Config} from './controllers/Config.js';
 import {prisma} from './database/prisma.js';
@@ -60,6 +59,7 @@ import {
   emailBodyCleanupQueue,
   idempotencyKeyCleanupQueue,
   imapReconcileQueue,
+  registerAccountEmailRecovery,
   scheduledEmailSweepQueue,
   segmentCountQueue,
   snoozeSweepQueue,
@@ -177,7 +177,7 @@ const server = new (class extends Server {
       new Config(),
       new EmailAccounts(),
       new Agents(),
-      new Callbacks(),
+      new AgentCallbacks(),
     ]);
 
     this.app.get('/health', (req, res) => {
@@ -615,6 +615,9 @@ void prisma.$connect().then(async () => {
   );
 
   signale.info('[BACKGROUND-JOB] Scheduled email sweep scheduled (BullMQ repeatable job, runs every 5 minutes)');
+
+  await registerAccountEmailRecovery();
+  signale.info('[BACKGROUND-JOB] Account email recovery scheduled (runs every 5 minutes)');
 
   if (process.env.EMAIL_ACCOUNT_IMAP_JOBS_ENABLED === 'true') {
     await imapReconcileQueue.upsertJobScheduler('imap-account-sweep', {every: 60000}, {

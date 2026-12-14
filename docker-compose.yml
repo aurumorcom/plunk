@@ -258,7 +258,7 @@ services:
     image: ${PLUNK_IMAGE:-ghcr.io/useplunk/plunk:latest}
     restart: unless-stopped
     init: true
-    entrypoint: ["node", "/app/apps/api/dist/jobs/imap-listener.js"]
+    entrypoint: ["node", "/app/apps/api/dist/jobs/imap-connector.js"]
     stop_grace_period: 35s
     mem_limit: 256m
     environment:

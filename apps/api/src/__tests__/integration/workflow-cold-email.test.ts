@@ -11,21 +11,21 @@ import request from 'supertest';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {factories, getPrismaClient} from '../../../../../test/helpers';
-import {Callbacks} from '../../controllers/Callbacks.js';
+import {AgentCallbacks} from '../../controllers/Agents.js';
 import {Workflows} from '../../controllers/Workflows.js';
 import {HttpException} from '../../exceptions/index.js';
+import {createAccountEmailRecoveryWorker} from '../../jobs/account-email-recovery-processor.js';
 import {createCampaignWorker} from '../../jobs/campaign-processor.js';
 import {createEmailWorker, processEmailJob} from '../../jobs/email-processor.js';
-import {createScheduledEmailSweepWorker, recoverDueColdWorkflowActions} from '../../jobs/scheduled-email-sweep-processor.js';
+import {createScheduledEmailSweepWorker} from '../../jobs/scheduled-email-sweep-processor.js';
 import {createWorkflowWorker} from '../../jobs/workflow-processor-queue.js';
 import {AgentService, type AgentCallback} from '../../services/AgentService.js';
-import {ColdWorkflowService, coldSendWindow} from '../../services/ColdWorkflowService.js';
 import {EmailAccountService} from '../../services/EmailAccountService.js';
 import {EmailService} from '../../services/EmailService.js';
 import {CampaignService} from '../../services/CampaignService.js';
 import {sendRawEmail} from '../../services/SESService.js';
-import {campaignQueue, emailQueue, QueueService, scheduledEmailSweepQueue, workflowQueue} from '../../services/QueueService.js';
-import {WorkflowExecutionService} from '../../services/WorkflowExecutionService.js';
+import {accountEmailRecoveryQueue, campaignQueue, emailQueue, QueueService, scheduledEmailSweepQueue, workflowQueue} from '../../services/QueueService.js';
+import {coldSendWindow, WorkflowExecutionService} from '../../services/WorkflowExecutionService.js';
 import {WorkflowService} from '../../services/WorkflowService.js';
 
 vi.mock('../../app/constants.js', async importOriginal => ({
@@ -38,6 +38,21 @@ vi.mock('../../services/SESService.js', () => ({
 }));
 
 const prisma = getPrismaClient();
+async function processDueWorkflowSteps() {
+  const runs = await prisma.workflowExecution.findMany({
+    where: {coldPausedAt: null, coldNextActionAt: {lte: new Date()}, status: {in: ['RUNNING', 'WAITING']}},
+    orderBy: [{coldNextActionAt: 'asc'}, {id: 'asc'}],
+    select: {id: true, currentStepId: true},
+  });
+  let processed = 0;
+  for (const run of runs) {
+    if (!run.currentStepId) continue;
+    await WorkflowExecutionService.processStepExecution(run.id, run.currentStepId);
+    processed++;
+  }
+  return processed;
+}
+
 const host = 'smtp.fixture.test';
 const start = new Date('2027-03-12T22:05:00Z'); // Friday, after New York's window, before spring DST.
 const firstDue = new Date('2027-03-15T13:00:00Z');
@@ -144,20 +159,20 @@ describe('account dispatch upgrade', () => {
     expect(await inventory()).toEqual(expect.arrayContaining([expect.objectContaining({id: staged!.id, reason: null}),
       expect.objectContaining({id: broadcast.id, reason: null})]));
     expect(await noGo()).toEqual(expect.arrayContaining([f.run.id, continuation.id, campaign.id, waitingCampaign.id, staged!.id, broadcast.id]));
-    await ColdWorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, true, f.user.id);
+    await WorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, true, f.user.id);
     await CampaignService.controlBroadcast(f.projectId, campaign.id, 'pause', f.user.id);
     await CampaignService.controlBroadcast(f.projectId, waitingCampaign.id, 'pause', f.user.id);
     expect(await noGo()).toEqual([continuation.id]);
-    await ColdWorkflowService.setPaused(f.projectId, f.workflow.id, continuation.id, true, f.user.id);
+    await WorkflowService.setPaused(f.projectId, f.workflow.id, continuation.id, true, f.user.id);
     expect(await noGo()).toEqual([]);
 
     vi.setSystemTime(new Date(+firstDue + 180_000));
-    const events = [emailQueue, campaignQueue, scheduledEmailSweepQueue, workflowQueue].map(queue =>
+    const events = [emailQueue, campaignQueue, scheduledEmailSweepQueue, workflowQueue, accountEmailRecoveryQueue].map(queue =>
       new QueueEvents(queue.name, {connection: queue.opts.connection}));
     try {
       await Promise.all(events.map(event => event.waitUntilReady()));
       for (const restart of [false, true]) {
-        const workers = [await createEmailWorker(), createCampaignWorker(), createScheduledEmailSweepWorker(), createWorkflowWorker()];
+        const workers = [await createEmailWorker(), createCampaignWorker(), createScheduledEmailSweepWorker(), createWorkflowWorker(), createAccountEmailRecoveryWorker()];
         try {
           const emailJob = restart ? await emailQueue.add('send-email', {emailId: staged!.id}) : priorTouch;
           if (!restart) await priorTouch.promote();
@@ -166,6 +181,8 @@ describe('account dispatch upgrade', () => {
           const workflowJob = await QueueService.queueWorkflowStep(continuation.id, f.first.id, 0, `upgrade-step-${restart}`);
           const sweep = await scheduledEmailSweepQueue.add('sweep', {});
           expect(await sweep.waitUntilFinished(events[2]!, 5_000)).toEqual({requeued: 0});
+          const recovery = await accountEmailRecoveryQueue.add('recover', {});
+          expect(await recovery.waitUntilFinished(events[4]!, 5_000)).toMatchObject({requeuedScheduled: 0});
           await Promise.all([emailJob.waitUntilFinished(events[0]!, 5_000), campaignJob.waitUntilFinished(events[1]!, 5_000),
             workflowJob.waitUntilFinished(events[3]!, 5_000)]);
           expect(await prisma.campaign.findUniqueOrThrow({where: {id: waitingCampaign.id}})).toMatchObject({
@@ -183,8 +200,8 @@ describe('account dispatch upgrade', () => {
     } finally {
       await Promise.all(events.map(event => event.close()));
     }
-    await ColdWorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, false, f.user.id);
-    expect(await recoverDueColdWorkflowActions()).toBe(1);
+    await WorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, false, f.user.id);
+    expect(await processDueWorkflowSteps()).toBe(1);
     for (const id of [staged!.id, broadcast.id, cancelled.id, ambiguous.id, legacy.id]) await processEmailJob(id);
     expect(f.sendMail).toHaveBeenCalledOnce();
     expect(sendRawEmail).toHaveBeenCalledOnce();
@@ -217,9 +234,9 @@ describe('template-backed cold cadence', () => {
     expect(initial).toMatchObject({status: 'SCHEDULED', emailAccountId: account.id, from: account.from,
       subject: 'Hello Taylor', scheduledFor: firstDue, smtpWindowClosesAt: new Date('2027-03-15T21:00:00Z')});
     expect(await loadRun()).toMatchObject({status: 'WAITING', coldNextActionAt: firstDue, coldSenderBound: true});
-    expect(await recoverDueColdWorkflowActions()).toBe(0);
+    expect(await processDueWorkflowSteps()).toBe(0);
     vi.setSystemTime(firstDue);
-    expect(await recoverDueColdWorkflowActions()).toBe(1);
+    expect(await processDueWorkflowSteps()).toBe(1);
     expect(enqueue).toHaveBeenLastCalledWith(initial!.id, firstDue);
     await processEmailJob(initial!.id);
     await processEmailJob(initial!.id);
@@ -227,11 +244,11 @@ describe('template-backed cold cadence', () => {
     expect(accepted).toMatchObject({status: 'SENT', smtpOutcome: 'ACCEPTED_BY_SMTP', deliveredAt: null});
     expect(sendMail).toHaveBeenCalledOnce();
     vi.setSystemTime(new Date('2027-03-15T13:05:00Z'));
-    expect(await recoverDueColdWorkflowActions()).toBe(1);
+    expect(await processDueWorkflowSteps()).toBe(1);
     expect(await loadRun()).toMatchObject({currentStepId: second.id, coldDeferReason: 'CADENCE_DELAY',
       coldNextActionAt: new Date('2027-03-15T14:05:00Z')});
     vi.setSystemTime(new Date(nextDue.getTime() + 5 * 60_000));
-    await Promise.all([recoverDueColdWorkflowActions(), WorkflowExecutionService.processStepExecution(run.id, second.id)]);
+    await Promise.all([processDueWorkflowSteps(), WorkflowExecutionService.processStepExecution(run.id, second.id)]);
     const outbox = await emails();
     expect(outbox).toHaveLength(2);
     const follow = outbox[1]!;
@@ -254,7 +271,7 @@ describe('template-backed cold cadence', () => {
     await processEmailJob(follow.id);
     await processEmailJob(follow.id);
     vi.setSystemTime(new Date('2027-03-15T14:10:00Z'));
-    await recoverDueColdWorkflowActions();
+    await processDueWorkflowSteps();
     if (scenario === 'thread') {
       expect(sendMail).toHaveBeenCalledTimes(2);
       expect(sendMail).toHaveBeenLastCalledWith(expect.objectContaining({envelope: {from: account.from, to: [contact.email]},
@@ -278,17 +295,17 @@ describe('template-backed cold cadence', () => {
     await prisma.emailAccount.update({where: {id: chosen}, data: {status: 'PAUSED'}});
     vi.setSystemTime(firstDue);
     await processEmailJob(email!.id);
-    await recoverDueColdWorkflowActions();
+    await processDueWorkflowSteps();
     expect(await loadRun()).toMatchObject({emailAccountId: chosen, coldDeferReason: 'STICKY_SENDER_UNAVAILABLE'});
     expect(sendMail).not.toHaveBeenCalled();
-    await expect(ColdWorkflowService.setPaused('foreign', workflow.id, run.id, true, null)).rejects.toThrow('not found');
-    await ColdWorkflowService.setPaused(projectId, workflow.id, run.id, true, user.id);
+    await expect(WorkflowService.setPaused('foreign', workflow.id, run.id, true, null)).rejects.toThrow('not found');
+    await WorkflowService.setPaused(projectId, workflow.id, run.id, true, user.id);
     await prisma.emailAccount.update({where: {id: chosen}, data: {status: 'ACTIVE'}});
     await processEmailJob(email!.id);
-    expect(await recoverDueColdWorkflowActions()).toBe(0);
+    expect(await processDueWorkflowSteps()).toBe(0);
     expect(sendMail).not.toHaveBeenCalled();
-    await ColdWorkflowService.setPaused(projectId, workflow.id, run.id, false, user.id);
-    await recoverDueColdWorkflowActions();
+    await WorkflowService.setPaused(projectId, workflow.id, run.id, false, user.id);
+    await processDueWorkflowSteps();
     await processEmailJob(email!.id);
     expect(await loadRun()).toMatchObject({emailAccountId: chosen, coldPausedAt: null});
     expect(sendMail).toHaveBeenCalledOnce();
@@ -407,6 +424,42 @@ async function seedAgent(fallback = false) {
 const advanceSeconds = (seconds: number) => vi.setSystemTime(new Date(firstDue.getTime() + seconds * 1000));
 
 describe('durable workflow Agent continuation', () => {
+  it('finishes the legacy sweep while an account recovery job is stalled in the Agent consumer', async () => {
+    const f = await seedAgent();
+    f.wake.mockRestore();
+    await prisma.workflowExecution.update({where: {id: f.run.id}, data: {coldNextActionAt: firstDue}});
+    const legacy = await prisma.email.create({data: {
+      projectId: f.projectId, contactId: f.contact.id, sourceType: 'TRANSACTIONAL', status: 'SCHEDULED',
+      scheduledFor: start, subject: 'Legacy fixture', body: 'Legacy fixture', from: 'sender@fixture.test',
+    }});
+    let releaseAgent!: () => void;
+    const stall = new Promise<void>(resolve => { releaseAgent = resolve; });
+    f.fetch.mockImplementation(async () => {
+      await stall;
+      return new Response(null, {status: 202});
+    });
+    const recoveryWorker = createAccountEmailRecoveryWorker();
+    const legacyWorker = createScheduledEmailSweepWorker();
+    const recoveryEvents = new QueueEvents(accountEmailRecoveryQueue.name, {connection: accountEmailRecoveryQueue.opts.connection});
+    const legacyEvents = new QueueEvents(scheduledEmailSweepQueue.name, {connection: scheduledEmailSweepQueue.opts.connection});
+    let workflowWorker: ReturnType<typeof createWorkflowWorker> | undefined;
+    try {
+      const recovery = await accountEmailRecoveryQueue.add('recover-account-email', {});
+      expect(await recovery.waitUntilFinished(recoveryEvents, 10_000)).toMatchObject({queuedWorkflows: 1});
+      expect(f.fetch).not.toHaveBeenCalled();
+      workflowWorker = createWorkflowWorker();
+      await vi.waitFor(() => expect(f.fetch).toHaveBeenCalledOnce(), {timeout: 10_000});
+      const sweep = await scheduledEmailSweepQueue.add('sweep-overdue-scheduled-emails', {});
+      expect(await sweep.waitUntilFinished(legacyEvents, 10_000)).toEqual({requeued: 1});
+      expect(await emailQueue.getJob(`email-sweep-${legacy.id}`)).toBeDefined();
+      expect(f.sendMail).not.toHaveBeenCalled();
+    } finally {
+      releaseAgent();
+      await Promise.all([workflowWorker?.close(), recoveryWorker.close(), legacyWorker.close(), recoveryEvents.close(), legacyEvents.close()]);
+      await (await emailQueue.getJob(`email-sweep-${legacy.id}`))?.remove();
+    }
+  });
+
   it('commits before egress, accepts one signed result, and recovers both lost jobs without a second touch', async () => {
     const f = await seedAgent();
     await Promise.all([f.tick(), f.tick(), f.tick()]);
@@ -423,7 +476,7 @@ describe('durable workflow Agent continuation', () => {
       constructor() {
         super();
         this.app.use(express.json({verify(req, _res, rawBody) { Object.assign(req, {rawBody}); }}));
-        this.addControllers(new Callbacks());
+        this.addControllers(new AgentCallbacks());
         const errors: ErrorRequestHandler = (error, _req, res, _next) => {
           res.status(error instanceof HttpException ? error.code : 500).json({error: error.message});
         };
@@ -452,7 +505,7 @@ describe('durable workflow Agent continuation', () => {
     expect(await f.emails()).toEqual([]);
     expect(f.sendMail).not.toHaveBeenCalled();
     f.enqueue.mockRejectedValueOnce(new Error('fixture lost email job'));
-    await Promise.all([recoverDueColdWorkflowActions(), f.tick(), f.tick()]);
+    await Promise.all([processDueWorkflowSteps(), f.tick(), f.tick()]);
     const [email] = await f.emails();
     expect(await f.emails()).toHaveLength(1);
     expect(email).toMatchObject({status: 'SCHEDULED', workflowStepExecutionId: visit.id, agentId: f.agent.id,
@@ -460,7 +513,7 @@ describe('durable workflow Agent continuation', () => {
     expect(await f.loadRun()).toMatchObject({currentStepId: f.first.id, status: 'WAITING'});
     expect(f.sendMail).not.toHaveBeenCalled();
     advanceSeconds(300);
-    expect(await recoverDueColdWorkflowActions()).toBe(1);
+    expect(await processDueWorkflowSteps()).toBe(1);
     const dispatches = await Promise.allSettled([processEmailJob(email!.id), processEmailJob(email!.id)]);
     expect(dispatches.some(result => result.status === 'fulfilled')).toBe(true);
     for (const result of dispatches) {
@@ -472,7 +525,7 @@ describe('durable workflow Agent continuation', () => {
     expect((await f.emails())[0]).toMatchObject({status: 'SENT', smtpOutcome: 'ACCEPTED_BY_SMTP', deliveredAt: null});
     expect(await f.visit()).toMatchObject({status: 'WAITING'});
     advanceSeconds(600);
-    await recoverDueColdWorkflowActions();
+    await processDueWorkflowSteps();
     expect(await f.visit()).toMatchObject({status: 'COMPLETED', agentOutcome: 'GENERATED', output: {smtpOutcome: 'ACCEPTED_BY_SMTP'}});
     expect(await f.loadRun()).toMatchObject({currentStepId: f.second.id, coldDeferReason: 'CADENCE_DELAY'});
     const details = await WorkflowService.getExecution(f.projectId, f.workflow.id, f.run.id);
@@ -489,15 +542,15 @@ describe('durable workflow Agent continuation', () => {
     await f.tick();
     expect(f.fetch).toHaveBeenCalledOnce();
     advanceSeconds(15);
-    await Promise.all([recoverDueColdWorkflowActions(), f.tick()]);
+    await Promise.all([processDueWorkflowSteps(), f.tick()]);
     advanceSeconds(45);
-    await Promise.all([recoverDueColdWorkflowActions(), f.tick()]);
+    await Promise.all([processDueWorkflowSteps(), f.tick()]);
     expect(f.fetch).toHaveBeenCalledTimes(3);
     expect(new Set(f.fetch.mock.calls.map(([, options]) => options.body)).size).toBe(1);
     const terminal = await f.visit();
     expect(terminal).toMatchObject({agentTriggerAttempts: 3, agentOutcome: 'TRIGGER_FAILED', error: 'AGENT_TRIGGER_FAILED'});
     await expect(f.complete()).rejects.toThrow('terminal');
-    await recoverDueColdWorkflowActions();
+    await processDueWorkflowSteps();
     const [fallback] = await f.emails();
     expect(fallback).toMatchObject({agentId: f.agent.id, templateId: f.template.id, subject: 'Hello Taylor'});
     await processEmailJob(fallback!.id);
@@ -515,9 +568,9 @@ describe('durable workflow Agent continuation', () => {
     expect(claimed).toMatchObject({status: 'WAITING', agentTriggerAttempts: 1, callbackTerminalAt: null, agentTriggerAcceptedAt: null});
     expect(f.fetch).not.toHaveBeenCalled();
     const original = post.mock.calls[0]![1];
-    expect(await recoverDueColdWorkflowActions()).toBe(0);
+    expect(await processDueWorkflowSteps()).toBe(0);
     advanceSeconds(15);
-    await Promise.all([recoverDueColdWorkflowActions(), f.tick()]);
+    await Promise.all([processDueWorkflowSteps(), f.tick()]);
     expect(f.fetch).toHaveBeenCalledOnce();
     expect(post.mock.calls[1]![1]).toMatchObject({token: original.token, idempotencyKey: claimed.id, context: original.context});
     const failure = {type: 'failed', success: false, data: undefined, error: 'fixture-only remote diagnostic'} as const;
@@ -525,10 +578,10 @@ describe('durable workflow Agent continuation', () => {
     expect(await f.complete(failure)).toEqual({acknowledged: true, duplicate: true});
     expect(await f.visit()).toMatchObject({agentOutcome: 'FAILED', agentTriggerAttempts: 2, error: 'AGENT_GENERATION_FAILED'});
     expect(await f.emails()).toEqual([]);
-    await recoverDueColdWorkflowActions();
+    await processDueWorkflowSteps();
     const [fallback] = await f.emails();
     expect(fallback).toMatchObject({subject: 'Hello Taylor', templateId: f.template.id, smtpAttemptCount: 0});
-    await ColdWorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, true, f.user.id);
+    await WorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, true, f.user.id);
     await processEmailJob(fallback!.id);
     expect(f.sendMail).not.toHaveBeenCalled();
     expect((await f.emails())[0]).toMatchObject({status: 'SCHEDULED', smtpAttemptCount: 0, smtpSubmissionStartedAt: null});
@@ -538,7 +591,7 @@ describe('durable workflow Agent continuation', () => {
     const f = await seedAgent(hasFallback);
     await f.tick();
     advanceSeconds(90);
-    const [callback] = await Promise.allSettled([f.complete(), recoverDueColdWorkflowActions(), f.tick()]);
+    const [callback] = await Promise.allSettled([f.complete(), processDueWorkflowSteps(), f.tick()]);
     expect(callback.status).toBe('rejected');
     expect(await f.visit()).toMatchObject({agentOutcome: 'TIMED_OUT', callbackEventId: null, error: 'AGENT_CALLBACK_TIMEOUT'});
     expect(await f.emails()).toHaveLength(hasFallback ? 1 : 0);
@@ -549,17 +602,17 @@ describe('durable workflow Agent continuation', () => {
   it('commits a fast callback despite a failing trigger response and defers materialization while paused', async () => {
     const f = await seedAgent(true);
     f.fetch.mockImplementationOnce(async () => {
-      await ColdWorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, true, f.user.id);
+      await WorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, true, f.user.id);
       expect(await f.complete()).toEqual({acknowledged: true});
       return new Response(null, {status: 503});
     });
     await f.tick();
     expect(await f.visit()).toMatchObject({agentOutcome: 'GENERATED', agentTriggerAttempts: 1});
     expect(f.wake).not.toHaveBeenCalled();
-    expect(await recoverDueColdWorkflowActions()).toBe(0);
+    expect(await processDueWorkflowSteps()).toBe(0);
     expect(await f.emails()).toEqual([]);
-    await ColdWorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, false, f.user.id);
-    expect(await recoverDueColdWorkflowActions()).toBe(1);
+    await WorkflowService.setPaused(f.projectId, f.workflow.id, f.run.id, false, f.user.id);
+    expect(await processDueWorkflowSteps()).toBe(1);
     expect((await f.emails())[0]).toMatchObject({subject: 'Generated subject', emailAccountId: f.account.id});
   });
 
@@ -576,7 +629,7 @@ describe('durable workflow Agent continuation', () => {
     expect(ended.callbackTerminalAt).not.toBeNull();
     expect(ended.agentOutcome).toBe(results[1]!.status === 'fulfilled' ? 'GENERATED' : 'CANCELLED');
     expect(await f.loadRun()).toMatchObject({status: 'CANCELLED', coldNextActionAt: null});
-    await recoverDueColdWorkflowActions();
+    await processDueWorkflowSteps();
     await f.tick();
     expect(await f.emails()).toEqual([]);
   });
@@ -608,7 +661,7 @@ describe('durable workflow Agent continuation', () => {
     await expect(f.complete({data: {subject: 'Injected\r\nheader', body: '<p>Ok</p>'}})).rejects.toThrow('invalid');
     expect(await f.visit()).toMatchObject({callbackTerminalAt: null});
     await f.complete();
-    await recoverDueColdWorkflowActions();
+    await processDueWorkflowSteps();
     const [email] = await f.emails();
     await prisma.email.update({where: {id: email!.id}, data: {subject: 'Changed after persistence'}});
     await processEmailJob(email!.id);

@@ -5,7 +5,6 @@ import {z} from 'zod';
 
 import {requireAuth, requireEmailVerified} from '../middleware/auth.js';
 import {EmailAccountService} from '../services/EmailAccountService.js';
-import {getMailboxDiagnostics} from '../services/MailboxDiagnosticsService.js';
 import {EmailService} from '../services/EmailService.js';
 import {NotAllowed, NotFound} from '../exceptions/index.js';
 import {MembershipService} from '../services/MembershipService.js';
@@ -38,7 +37,7 @@ export class EmailAccounts {
     const {id} = UtilitySchemas.id.parse(req.params);
     res.set('Cache-Control', 'no-store');
     try {
-      return res.status(200).json(await getMailboxDiagnostics(auth.projectId, id));
+      return res.status(200).json(await EmailAccountService.getMailboxDiagnostics(auth.projectId, id));
     } catch (error) {
       if (error instanceof NotFound) throw error;
       return res.status(503).json({error: 'MAILBOX_DIAGNOSTICS_UNAVAILABLE'});

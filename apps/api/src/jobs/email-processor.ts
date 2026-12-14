@@ -29,7 +29,6 @@ import {
   buildEmailHeaders,
   classifyEmail,
   senderOneClickUrl,
-  withSourceEmail,
 } from '../services/EmailHeaderService.js';
 import {EmailService} from '../services/EmailService.js';
 import {EventService} from '../services/EventService.js';
@@ -38,6 +37,7 @@ import {emailQueue} from '../services/QueueService.js';
 import {SecurityService} from '../services/SecurityService.js';
 import {getSendingQuota, sendRawEmail} from '../services/SESService.js';
 import {ThrottleService} from '../services/ThrottleService.js';
+import {preferenceVariables} from '../utils/emailContent.js';
 
 /** A delayed job may fire a little before its time; within this, a scheduled email is due */
 const SCHEDULE_TOLERANCE_MS = 5000;
@@ -244,9 +244,7 @@ export async function processEmailJob(emailId: string): Promise<void> {
         email: email.contact.email,
         ...contactData,
         data: contactData,
-        unsubscribeUrl: withSourceEmail(`${DASHBOARD_URI}/unsubscribe/${email.contact.id}`, emailId),
-        subscribeUrl: withSourceEmail(`${DASHBOARD_URI}/subscribe/${email.contact.id}`, emailId),
-        manageUrl: withSourceEmail(`${DASHBOARD_URI}/manage/${email.contact.id}`, emailId),
+        ...preferenceVariables(DASHBOARD_URI, email.contact.id, emailId),
       },
     });
 

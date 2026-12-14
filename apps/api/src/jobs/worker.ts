@@ -9,6 +9,7 @@
 import {Worker} from 'bullmq';
 import signale from 'signale';
 
+import {createAccountEmailRecoveryWorker} from './account-email-recovery-processor.js';
 import {createApiRequestCleanupWorker} from './api-request-cleanup-processor.js';
 import {buildBackgroundIndexes} from './background-index-builder.js';
 import {createIdempotencyKeyCleanupWorker} from './idempotency-key-cleanup-processor.js';
@@ -61,6 +62,9 @@ async function startWorkers() {
     const scheduledEmailSweepWorker = createScheduledEmailSweepWorker();
     workers.push({name: 'scheduled-email-sweep', worker: scheduledEmailSweepWorker});
     signale.success('[WORKER] Scheduled email sweep worker started');
+
+    workers.push({name: 'account-email-recovery', worker: createAccountEmailRecoveryWorker()});
+    signale.success('[WORKER] Account email recovery worker started');
 
     if (process.env.EMAIL_ACCOUNT_IMAP_JOBS_ENABLED === 'true') {
       workers.push({name: 'imap-reconcile', worker: createImapReconcileWorker()});

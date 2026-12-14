@@ -280,7 +280,7 @@ COPY --from=builder --chown=plunk:nodejs /app/apps/api/package.json ./apps/api/
 COPY --from=builder --chown=plunk:nodejs /app/apps/smtp/package.json ./apps/smtp/
 
 # Check the production-only workspace links from the packages that import them.
-RUN node -e "const {createRequire} = require('node:module'); createRequire('/app/apps/api/dist/jobs/imap-listener.js').resolve('@plunk/shared'); createRequire('/app/packages/shared/dist/schemas/index.js').resolve('@plunk/db');"
+RUN node -e "const {createRequire} = require('node:module'); createRequire('/app/apps/api/dist/jobs/imap-connector.js').resolve('@plunk/shared'); createRequire('/app/packages/shared/dist/schemas/index.js').resolve('@plunk/db');"
 
 # ============================================
 # Copy Next.js apps with their standalone builds

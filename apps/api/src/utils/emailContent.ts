@@ -1,5 +1,7 @@
 import sanitizeHtml from 'sanitize-html';
 
+import {buildEmailHeaders, withSourceEmail} from '../services/EmailHeaderService.js';
+
 import {htmlToPlainText} from './mime.js';
 
 /**
@@ -96,4 +98,30 @@ export function truncateForAnalysis(text: string, maxLength: number): string {
   const omitted = text.length - headLength - tailLength;
 
   return `${text.slice(0, headLength)}\n[... ${omitted} characters omitted ...]\n${text.slice(-tailLength)}`;
+}
+
+export function preferenceVariables(dashboardOrigin: string, contactId: string, sourceEmailId: string) {
+  return {
+    unsubscribeUrl: withSourceEmail(`${dashboardOrigin}/unsubscribe/${contactId}`, sourceEmailId),
+    subscribeUrl: withSourceEmail(`${dashboardOrigin}/subscribe/${contactId}`, sourceEmailId),
+    manageUrl: withSourceEmail(`${dashboardOrigin}/manage/${contactId}`, sourceEmailId),
+  };
+}
+
+export function composeSmtpMarketing(
+  storedHtml: string,
+  dashboardOrigin: string,
+  contactId: string,
+  sourceEmailId: string,
+) {
+  const {unsubscribeUrl} = preferenceVariables(dashboardOrigin, contactId, sourceEmailId);
+  return {
+    html: `${storedHtml}<p><a href="${unsubscribeUrl}">Unsubscribe</a></p>`,
+    headers: buildEmailHeaders({
+      emailClass: 'marketing',
+      isCampaign: true,
+      unsubscribeId: contactId,
+      sourceEmailId,
+    }),
+  };
 }

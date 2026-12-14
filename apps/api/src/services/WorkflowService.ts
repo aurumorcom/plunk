@@ -1,6 +1,6 @@
 import type {Workflow, WorkflowExecution, WorkflowStep, WorkflowTransition} from '@plunk/db';
 import {Prisma, WorkflowExecutionStatus} from '@plunk/db';
-import {formatDuration} from '@plunk/shared';
+import {ColdWorkflowSendSchema, formatDuration} from '@plunk/shared';
 import type {
   PaginatedResponse,
   WorkflowExecutionWithDetails,
@@ -15,14 +15,38 @@ import {prisma} from '../database/prisma.js';
 import {BadRequest, ConflictError, HttpException} from '../exceptions/index.js';
 import type {ListSort} from '../utils/listSort.js';
 
-import {ColdWorkflowService} from './ColdWorkflowService.js';
 import {ContactFieldService} from './ContactFieldService.js';
 import {EventService} from './EventService.js';
 import {NtfyService} from './NtfyService.js';
 import {WorkflowEntryService} from './WorkflowEntryService.js';
-import {WorkflowExecutionService} from './WorkflowExecutionService.js';
+import {coldSenderAccountIds, isColdWorkflowConfig, WorkflowExecutionService} from './WorkflowExecutionService.js';
 
 export class WorkflowService {
+  public static async validateColdReferences(db: Prisma.TransactionClient, projectId: string, type: string, raw: unknown,
+    templateId?: string | null, agentColumnId?: string | null) {
+    if (!isColdWorkflowConfig(raw)) return null;
+    const parsed = ColdWorkflowSendSchema.safeParse(raw);
+    if (type !== 'SEND_EMAIL' || !parsed.success || agentColumnId ||
+      (templateId && (parsed.data.content.mode !== 'TEMPLATE' || templateId !== parsed.data.content.templateId))) {
+      throw new HttpException(400, 'INVALID_COLD_WORKFLOW_CONFIG');
+    }
+    const config = parsed.data;
+    const {content} = config;
+    const agent = content.mode === 'AGENT' ? await db.agent.findFirst({where: {id: content.agentId, projectId},
+      select: {id: true, timeoutSeconds: true, updatedAt: true}}) : null;
+    if (content.mode === 'AGENT' && !agent) throw new HttpException(400, 'INVALID_COLD_AGENT');
+    const reference = content.mode === 'TEMPLATE' ? content.templateId :
+      content.fallback.mode === 'TEMPLATE' ? content.fallback.templateId : null;
+    const template = reference ? await db.template.findFirst({where: {id: reference, projectId, type: 'COLD'}}) : null;
+    if (reference && !template) throw new HttpException(400, content.mode === 'AGENT' ? 'INVALID_COLD_AGENT_FALLBACK' : 'INVALID_COLD_TEMPLATE');
+    const ids = coldSenderAccountIds(config);
+    if (ids && await db.emailAccount.count({where: {id: {in: ids}, projectId,
+      domain: {projectId}, user: {memberships: {some: {projectId}}}}}) !== new Set(ids).size) {
+      throw new HttpException(400, 'INVALID_COLD_SENDER_REFERENCE');
+    }
+    return {config, template, agent};
+  }
+
   private static async validateStepTemplate(projectId: string, templateId?: string | null): Promise<void> {
     if (templateId === undefined || templateId === null) {
       return;
@@ -488,7 +512,7 @@ export class WorkflowService {
       const stepIdMap = new Map<string, string>();
 
       for (const step of source.steps) {
-        await ColdWorkflowService.validateReferences(tx, projectId, step.type, step.config, step.templateId, step.agentId);
+        await this.validateColdReferences(tx, projectId, step.type, step.config, step.templateId, step.agentId);
         const created = await tx.workflowStep.create({
           data: {
             workflowId: newWorkflow.id,
@@ -545,7 +569,7 @@ export class WorkflowService {
       }
     }
 
-    await ColdWorkflowService.validateReferences(prisma, projectId, data.type, data.config, data.templateId);
+    await this.validateColdReferences(prisma, projectId, data.type, data.config, data.templateId);
     await this.validateStepTemplate(projectId, data.templateId);
 
     const newStep = await prisma.workflowStep.create({
@@ -625,7 +649,7 @@ export class WorkflowService {
       }
     }
 
-    await ColdWorkflowService.validateReferences(prisma, projectId, step.type,
+    await this.validateColdReferences(prisma, projectId, step.type,
       data.config === undefined ? step.config : data.config, data.templateId === undefined ? step.templateId : data.templateId, step.agentId);
     await this.validateStepTemplate(projectId, data.templateId);
 
@@ -888,7 +912,7 @@ export class WorkflowService {
       );
     }
 
-    await ColdWorkflowService.validateReferences(prisma, projectId, data.type, data.config, data.templateId);
+    await this.validateColdReferences(prisma, projectId, data.type, data.config, data.templateId);
     await this.validateStepTemplate(projectId, data.templateId);
 
     return prisma.$transaction(async tx => {
@@ -1278,6 +1302,28 @@ export class WorkflowService {
     return execution;
   }
 
+  public static async setPaused(projectId: string, workflowId: string, executionId: string, paused: boolean, actorUserId: string | null) {
+    return prisma.$transaction(async tx => {
+      await WorkflowExecutionService.lockRun(tx, executionId);
+      const run = await tx.workflowExecution.findFirst({where: {id: executionId, workflowId, workflow: {projectId}, contact: {projectId}},
+        include: {currentStep: {select: {config: true, type: true}}}});
+      if (!run) throw new HttpException(404, 'Workflow execution not found');
+      const atColdTouch = run.currentStep?.type === 'SEND_EMAIL' && isColdWorkflowConfig(run.currentStep.config);
+      if ((run.status !== WorkflowExecutionStatus.RUNNING && run.status !== WorkflowExecutionStatus.WAITING) || (!atColdTouch && run.coldDeferReason !== 'CADENCE_DELAY')) {
+        throw new HttpException(409, 'WORKFLOW_RUN_NOT_AT_ACTIVE_COLD_TOUCH');
+      }
+      if (!!run.coldPausedAt === paused) return run;
+      const now = new Date();
+      const updated = await tx.workflowExecution.update({where: {id: executionId}, data: {
+        coldPausedAt: paused ? now : null,
+        coldNextActionAt: run.coldDeferReason === 'CADENCE_DELAY' || paused ? run.coldNextActionAt ?? now : now,
+      }});
+      await tx.event.create({data: {projectId, name: paused ? 'workflow.cold.paused' : 'workflow.cold.resumed',
+        data: {executionId, workflowId, actorUserId}}});
+      return updated;
+    });
+  }
+
   public static async cancelExecution(
     projectId: string,
     workflowId: string,
@@ -1285,14 +1331,14 @@ export class WorkflowService {
     actorUserId?: string | null,
   ): Promise<WorkflowExecution> {
     return prisma.$transaction(async tx => {
-      await ColdWorkflowService.lockRun(tx, executionId);
+      await WorkflowExecutionService.lockRun(tx, executionId);
       const run = await tx.workflowExecution.findFirst({where: {id: executionId, workflowId, workflow: {projectId}, contact: {projectId}}});
       if (!run) throw new HttpException(404, 'Workflow execution not found');
       if (['CANCELLED', 'COMPLETED', 'FAILED'].includes(run.status)) return run;
       const updated = await tx.workflowExecution.update({where: {id: executionId}, data: {
         status: 'CANCELLED', completedAt: new Date(), exitReason: 'Cancelled by user', coldNextActionAt: null,
       }});
-      await ColdWorkflowService.stopAgentWaits(tx, [executionId], 'WORKFLOW_CANCELLED');
+      await WorkflowExecutionService.stopAgentWaits(tx, [executionId], 'WORKFLOW_CANCELLED');
       await tx.email.updateMany({where: {projectId, workflowExecutionId: executionId, sourceType: 'WORKFLOW',
         requiresAccountSmtp: true, status: {in: ['PENDING', 'SCHEDULED']}}, data: {status: 'CANCELLED', error: 'WORKFLOW_CANCELLED'}});
       if (run.coldSenderBound || run.coldNextActionAt || run.coldPausedAt) {
@@ -1313,7 +1359,7 @@ export class WorkflowService {
         select: {id: true},
       });
       if (runs.length) {
-        await ColdWorkflowService.stopAgentWaits(tx, runs.map(run => run.id), 'WORKFLOW_CANCELLED');
+        await WorkflowExecutionService.stopAgentWaits(tx, runs.map(run => run.id), 'WORKFLOW_CANCELLED');
         await tx.email.updateMany({where: {projectId, workflowExecutionId: {in: runs.map(run => run.id)},
           sourceType: 'WORKFLOW', requiresAccountSmtp: true, status: {in: ['PENDING', 'SCHEDULED']}},
         data: {status: 'CANCELLED', error: 'WORKFLOW_CANCELLED'}});
