@@ -1,8 +1,11 @@
 import type {Contact, Project} from '@plunk/db';
 import {describe, expect, it} from 'vitest';
 
+import {API_URI} from '../../app/constants.js';
+import {withSourceEmail} from '../../services/EmailHeaderService.js';
+
 import {EmailService} from '../../services/EmailService.js';
-import {extractVisibleEmailText, truncateForAnalysis} from '../emailContent.js';
+import {composeSmtpMarketing, extractVisibleEmailText, preferenceVariables, truncateForAnalysis} from '../emailContent.js';
 
 const PHISHING_MESSAGE =
   'Sie haben Anspruch auf eine Rückerstattung in Höhe von CHF 431.50. Zur Bestätigung antworten Sie bitte auf diese E-Mail.';
@@ -94,5 +97,45 @@ describe('truncateForAnalysis', () => {
     expect(result.startsWith('START')).toBe(true);
     expect(result.endsWith('END')).toBe(true);
     expect(result).toContain(`[... ${text.length - 400} characters omitted ...]`);
+  });
+});
+
+const contactId = 'fixture-contact';
+const emailId = 'source/email + id';
+const query = '?e=source%2Femail%20%2B%20id';
+
+describe('email composition', () => {
+  it.each(['https://preferences.fixture.test', 'http://localhost:3000/dashboard'])(
+    'attributes all preference variables using the configured dashboard base %s',
+    dashboard => {
+      expect(preferenceVariables(dashboard, contactId, emailId)).toEqual({
+        subscribeUrl: `${dashboard}/subscribe/${contactId}${query}`,
+        unsubscribeUrl: `${dashboard}/unsubscribe/${contactId}${query}`,
+        manageUrl: `${dashboard}/manage/${contactId}${query}`,
+      });
+    },
+  );
+
+  it.each([
+    ['/manage/contact?utm=fixture#options', '/manage/contact?utm=fixture&e=source%2Femail%20%2B%20id#options'],
+    ['/manage/contact#options?tab=mail', '/manage/contact?e=source%2Femail%20%2B%20id#options?tab=mail'],
+  ])('preserves the query and fragment in %s', (url, expected) => {
+    expect(withSourceEmail(url, emailId)).toBe(expected);
+    expect(withSourceEmail(url)).toBe(url);
+  });
+
+  it('adds only the existing campaign footer and one-click/bulk headers to stored HTML', () => {
+    const dashboard = 'https://preferences.fixture.test';
+    const stored = '<p>{{ manageUrl }}</p><a href="https://sender.fixture.test/opt-out">Literal</a>';
+    expect(composeSmtpMarketing(stored, dashboard, contactId, emailId)).toEqual({
+      html: `${stored}<p><a href="${dashboard}/unsubscribe/${contactId}${query}">Unsubscribe</a></p>`,
+      headers: {
+        'List-Unsubscribe': `<${API_URI}/unsubscribe/${contactId}${query}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        'Precedence': 'bulk',
+        'Auto-Submitted': 'auto-generated',
+        'X-Auto-Response-Suppress': 'All',
+      },
+    });
   });
 });

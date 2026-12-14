@@ -69,7 +69,7 @@ export default defineConfig({
             '.turbo/**',
             'apps/mcp/**',
             'apps/api/src/services/__tests__/EmailAccountService.test.ts',
-            'apps/api/src/services/__tests__/AgentCallbackProof.test.ts',
+            'apps/api/src/services/__tests__/AgentService.callbackProof.test.ts',
             'packages/shared/**',
           ],
         },
@@ -90,7 +90,7 @@ export default defineConfig({
           environment: 'node',
           include: [
             'apps/api/src/services/__tests__/EmailAccountService.test.ts',
-            'apps/api/src/services/__tests__/AgentCallbackProof.test.ts',
+            'apps/api/src/services/__tests__/AgentService.callbackProof.test.ts',
           ],
         },
       },

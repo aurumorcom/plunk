@@ -90,6 +90,10 @@ A marketing campaign can explicitly opt into account-backed broadcast by configu
 
 Only SMTP-ready, sender-authorized EmailAccounts on verified, unpaused domains can be selected. Agent content, when configured, is generated and validated once before recipient fan-out. Existing non-opt-in campaigns keep SES behavior. Account-backed messages never fall back to SES. SMTP acceptance is not proof of recipient delivery; without a provider-specific feedback source, SMTP accounts do not inherit SES delivery, bounce or complaint events. Pause or cancel through the campaign's scoped controls; neither action recalls messages already in flight or accepted by the provider.
 
+A temporary sender issue does not necessarily stop the entire campaign: other eligible recipients may continue while affected recipients wait for the issue to clear. A recipient is not silently reassigned around an existing owner or sender affinity, and waiting recipients do not expire automatically. A campaign can therefore remain pending until the blocker clears or an operator pauses or cancels it. Audience membership and eligibility are checked again before sending resumes for an affected recipient.
+
+For new account-backed static broadcast rows, supported template preference variables are populated with links attributed to that row's Email ID, enabling campaign unsubscribe attribution. This does not retrofit already-rendered or persisted message snapshots, nor links hard-coded literally in template content. Unsubscribe events without a usable source Email ID—including operator changes and static/new rows whose old links lack attribution—cannot be attributed to a particular campaign; SMTP also does not supply SES feedback events. Do not infer delivery or click tracking from SMTP acceptance.
+
 See [Project email integrations](/api-reference/project-email-integrations) for the configuration schema, preflight/status/pause/resume routes and authentication requirements. These project integration routes are outside the public `/v1` OpenAPI spec.
 
 ## Stats
@@ -110,7 +114,7 @@ On the campaign page, click any of the three figures to see the contacts behind 
 
 Bounces and complaints flip the contact to unsubscribed as well, but they are reported in their own column and never in `unsubscribedCount` — the same lost recipient counted twice would overstate both.
 
-`unsubscribedCount` also excludes opt-outs it cannot attribute: a dashboard toggle, a CSV import, `PATCH /contacts/:id`, or a link from mail sent before the parameter existed belongs to no campaign, so it is counted against none. See [Unsubscribe pages](/unsubscribe-pages#knowing-which-email-caused-it).
+`unsubscribedCount` also excludes opt-outs it cannot attribute: a dashboard toggle, a CSV import, `PATCH /contacts/:id`, or a link from mail sent before the attribution parameter existed belongs to no campaign, so it is counted against none. Static account-backed rows created before attributed links were enabled have the same limitation; newly created rows support attribution only when the recipient follows an attributed link. See [Unsubscribe pages](/unsubscribe-pages#knowing-which-email-caused-it).
 
 Complaint rate deserves attention out of proportion to its size: mailbox providers measure it in fractions of a percent, and a sustained rate above roughly 0.1% puts sending at risk. A handful of complaints on one campaign is a signal worth acting on, which is why the dashboard leads that card with the count rather than the percentage.
 
